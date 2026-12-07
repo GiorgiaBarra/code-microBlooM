@@ -24,21 +24,21 @@ import source.setup.setup as setup
 PARAMETERS = MappingProxyType(
     {
         # Setup parameters for blood flow model
-        "read_network_option": 1,  # 1: generate hexagonal graph
+        "read_network_option": 2,  # 1: generate hexagonal graph
                                    # 2: import graph from csv files
                                    # 3: import graph from igraph format (pickle file)
-        "write_network_option": 2,  # 1: do not write anything
+        "write_network_option": 3,  # 1: do not write anything
                                     # 2: write to igraph format (.pkl file)
                                     # 3: write to vtp format (.vtp)
                                     # 4: write to two csv files (.csv)
         "tube_haematocrit_option": 2,  # 1: No RBCs (ht=0)
                                        # 2: Constant haematocrit
-        "rbc_impact_option": 2,  # 1: No RBCs (hd=0) - makes only sense if tube_haematocrit_option:1 or ht=0
+        "rbc_impact_option": 3,  # 1: No RBCs (hd=0) - makes only sense if tube_haematocrit_option:1 or ht=0
                                  # 2: Laws by Pries, Neuhaus, Gaehtgens (1992)
                                  # 3: Laws by Pries and Secomb (2005)
         "solver_option": 1,  # 1: Direct solver
                              # 2: PyAMG solver
-        "iterative_routine": 1,  # 1: Forward problem
+        "iterative_routine": 2,  # 1: Forward problem
                                  # 2: Iterative routine (ours)
                                  # 3: Iterative routine (Berg Thesis) [https://oatao.univ-toulouse.fr/25471/1/Berg_Maxime.pdf]
                                  # 4: Iterative routine (Rasmussen et al. 2018) [https://onlinelibrary.wiley.com/doi/10.1111/micc.12445]

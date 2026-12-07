@@ -31,6 +31,7 @@ class FlowNetwork(object):
 
         # Vertex attributes
         self.xyz = None  # coordination (2d np.array)
+        self.vessel_type = None
         self.pressure = None  # pressure (1d np.array)
 
         # Edge attributes
@@ -53,6 +54,8 @@ class FlowNetwork(object):
         self.boundary_vs = None  # vertex ids of boundaries (1d np.array)
         self.boundary_val = None  # boundary values (1d np.array)
         self.boundary_type = None  # boundary type (1: pressure, 2: flow rate)
+
+        self.subset_nodes = None  # node indices belonging to subset S (1d np.array)
 
         # Solver
         self.system_matrix = None  # system matrix of linear system of equations

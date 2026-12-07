@@ -98,6 +98,19 @@ class FlowBalanceClass(FlowBalance):
         iteration = flownetwork.iteration
         flow_balance = self._get_flow_balance(flownetwork)
 
+        print(f"\n  ── Flow statistics ──")
+        pcts = [0, 1, 5, 25, 50, 75, 95, 99, 100]
+        abs_flow = np.abs(flow_rate)
+        f_percentiles = np.percentile(abs_flow, pcts)
+        for p, val in zip(pcts, f_percentiles):
+            label = "min" if p == 0 else "max" if p == 100 else f"p{p}"
+            print(f"    {label:>5s}: {val:.4e}")
+        print(f"    mean:  {abs_flow.mean():.4e}")
+        print(f"    std:   {abs_flow.std():.4e}")
+        print(f"    Edge con |flow| < 1e-23: {(abs_flow < 1e-23).sum()} / {len(flow_rate)}")
+
+
+
         ref_flow = np.abs(flow_rate[boundary_vs[0]])
         tol_flow = tol * ref_flow
 
@@ -120,6 +133,15 @@ class FlowBalanceClass(FlowBalance):
         # it is computed the new flow inside
         if self._PARAMETERS["ZeroFlowThreshold"] is True and flownetwork.zeroFlowThreshold is None:
             flownetwork.flow_rate = set_low_flow_threshold(flownetwork, local_balance)
+
+        print(f"\n--- Flow Balance Info (iter {flownetwork.iteration}) ---")
+        print(f"  tol_flow               = {tol_flow:.2e}")
+        print(f"  max |local_balance|    = {np.max(local_balance):.2e}")
+        print(f"  zeroFlowThreshold      = {flownetwork.zeroFlowThreshold}")
+        if flownetwork.zeroFlowThreshold is not None:
+            n_zero = np.sum(np.abs(flownetwork.flow_rate) <= flownetwork.zeroFlowThreshold)
+            print(f"  vasi con flusso nullo  = {n_zero}/{flownetwork.nr_of_es}")
+        print(f"-------------------------------------------\n")
 
         # Compute the max residual of RBCs
         # RBC balance

@@ -3,7 +3,7 @@
 # 1) Run test case with only the blood flow model
 # import testcases.testcase_blood_flow_model
 
-# 2) Run test case with the blood flow considering the phase separation of red blood cells (RBCs) (iterative model)
+# 2) Run test case with the blood flow considering the phase separation of red blood cells (RBCs) (iterative model)3
 # import testcases.testcase_blood_flow_iterative_model
 
 # 3) Run test case with the blood flow model considering vascular distensibility
