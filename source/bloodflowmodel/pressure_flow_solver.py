@@ -157,10 +157,55 @@ class PressureFlowSolverSparseDirect(PressureFlowSolver):
         :param flownetwork: flow network object
         :type flownetwork: source.flow_network.FlowNetwork
         """
-        pressure = spsolve(flownetwork.system_matrix, flownetwork.rhs)
+        A_original = flownetwork.system_matrix.copy()
+        b_original = flownetwork.rhs.copy()
+
+        A = A_original.tolil()
+        b = b_original.copy()
+
+        P_min = 1333.22  # ~10 mmHg
+        max_fix_iterations = 20
+        fixed_nodes = []
+
+        for fix_iter in range(max_fix_iterations):
+            pressure = spsolve(csr_matrix(A), b)
+
+            # Check only boundary nodes with negative pressure
+            boundary_vs = flownetwork.boundary_vs
+            boundary_types = flownetwork.boundary_type
+
+            # Only consider type 5 (gradient BC) nodes
+            type5_mask = boundary_types == 5
+            type5_vids = boundary_vs[type5_mask]
+
+            negative_bc = [(int(vid), pressure[int(vid)])
+                           for vid in type5_vids
+                           if pressure[int(vid)] < 0
+                           and int(vid) not in fixed_nodes]
+
+            if len(negative_bc) == 0:
+                break
+
+            # Fix the WORST one only
+            worst_vid, worst_p = min(negative_bc, key=lambda x: x[1])
+            fixed_nodes.append(worst_vid)
+
+            print(f"  Fix iter {fix_iter}: node {worst_vid} "
+                  f"P={worst_p:.1f} → {P_min:.1f} Pa "
+                  f"(total fixed: {len(fixed_nodes)})")
+
+            # Modify system: Dirichlet BC for this node
+            A[worst_vid, :] = 0
+            A[worst_vid, worst_vid] = 1.0
+            b[worst_vid] = P_min
+
+        if len(fixed_nodes) > 0:
+            print(f"  Fixed {len(fixed_nodes)} nodes. "
+                  f"Final min_P={pressure.min():.1f} Pa")
+
+        flownetwork.pressure = pressure
 
         if self._PARAMETERS['iterative_routine'] == 3:
-            # Berg approach
             if flownetwork.iteration == 0:
                 flownetwork.pressure_convergence_criteria_berg = None
             else:
@@ -168,6 +213,170 @@ class PressureFlowSolverSparseDirect(PressureFlowSolver):
                 flownetwork.pressure_convergence_criteria_berg = pressure_berg(flownetwork, pressure)
 
         flownetwork.pressure = pressure
+
+        # ─── DEBUG: check Type 5 flow direction ───
+        boundary_vs = flownetwork.boundary_vs
+        boundary_types = flownetwork.boundary_type
+        edge_list = flownetwork.edge_list
+
+        type5_vids = boundary_vs[boundary_types == 5]
+
+        n_correct_t5 = 0
+        n_total_t5 = 0
+
+        print(f"\n  Type 5 flow direction:")
+        for vid in type5_vids:
+            vid = int(vid)
+            vtype = int(flownetwork.vessel_type[vid])
+
+            if vtype == 2:
+                continue
+
+            neighbor = None
+            best_diam = 0
+
+            mask = (edge_list[:, 0] == vid) | (edge_list[:, 1] == vid)
+            edge_indices = np.where(mask)[0]
+
+            for ei in edge_indices:
+                u, v = int(edge_list[ei, 0]), int(edge_list[ei, 1])
+                nb = v if u == vid else u
+
+                if int(flownetwork.vessel_type[nb]) == vtype:
+                    d = float(flownetwork.diameter[ei])
+                    if d > best_diam:
+                        best_diam = d
+                        neighbor = nb
+
+            if neighbor is None:
+                continue
+
+            n_total_t5 += 1
+
+            dp = pressure[neighbor] - pressure[vid]
+
+            if vtype == 3:
+                correct = dp > 0
+                direction = "OUT" if dp > 0 else "IN"
+            elif vtype == 4:
+                correct = dp < 0
+                direction = "IN" if dp < 0 else "OUT"
+            else:
+                continue
+
+            if correct:
+                n_correct_t5 += 1
+
+            symbol = "✅" if correct else "❌"
+            print(f"    Node {vid}(type={vtype}): "
+                  f"P_vid={pressure[vid]:.2f}, "
+                  f"P_neighbor={pressure[neighbor]:.2f}, "
+                  f"ΔP={dp:.4f}, {direction} {symbol}")
+
+        print(f"\n  Correct Type 5: {n_correct_t5}/{n_total_t5} "
+              f"({100 * n_correct_t5 / max(n_total_t5, 1):.1f}%)")
+
+        # ─── DEBUG: check Type 1 (outflow) and Type 2 (inflow) boundary nodes ───
+        n_correct_t1 = 0
+        n_total_t1 = 0
+        n_correct_t2 = 0
+        n_total_t2 = 0
+
+        print(f"\n  Type 1 (outflow) & Type 2 (inflow) check:")
+
+        for idx, vid in enumerate(boundary_vs):
+            vid = int(vid)
+            btype = int(boundary_types[idx])
+
+            if btype not in (1, 2):
+                continue
+
+            vtype = int(flownetwork.vessel_type[vid])
+
+            # Find edges connected to this boundary node
+            mask = (edge_list[:, 0] == vid) | (edge_list[:, 1] == vid)
+            edge_indices = np.where(mask)[0]
+
+            # Select representative edge
+            if len(edge_indices) == 1:
+                ei = edge_indices[0]
+            else:
+                best_ei = None
+                best_diam = -1
+                for ei_candidate in edge_indices:
+                    u, v = int(edge_list[ei_candidate, 0]), int(edge_list[ei_candidate, 1])
+                    nb = v if u == vid else u
+                    if int(flownetwork.vessel_type[nb]) == vtype:
+                        d = float(flownetwork.diameter[ei_candidate])
+                        if d > best_diam:
+                            best_diam = d
+                            best_ei = ei_candidate
+
+                if best_ei is None:
+                    best_diam = -1
+                    for ei_candidate in edge_indices:
+                        d = float(flownetwork.diameter[ei_candidate])
+                        if d > best_diam:
+                            best_diam = d
+                            best_ei = ei_candidate
+
+                ei = best_ei
+
+            u, v = int(edge_list[ei, 0]), int(edge_list[ei, 1])
+            nb_node = v if vid == u else u
+
+            p_vid = pressure[vid]
+            p_nb = pressure[nb_node]
+            dp = p_nb - p_vid
+
+            if btype == 1:
+                # Outflow: interior pushes toward boundary → P_nb > P_vid
+                correct = dp > 0
+                expected = "OUTFLOW"
+                n_total_t1 += 1
+                if correct:
+                    n_correct_t1 += 1
+            elif btype == 2:
+                # Inflow: boundary pushes into interior → P_vid > P_nb
+                correct = dp < 0
+                expected = "INFLOW"
+                n_total_t2 += 1
+                if correct:
+                    n_correct_t2 += 1
+
+            symbol = "✅" if correct else "❌"
+            print(f"    Node {vid}(btype={btype}, vtype={vtype}): "
+                  f"edge {ei}, neighbor={nb_node}(vtype={int(flownetwork.vessel_type[nb_node])}), "
+                  f"D={flownetwork.diameter[ei]:.2f}, "
+                  f"P_vid={p_vid:.4f}, P_nb={p_nb:.4f}, ΔP={dp:.4f} {expected} {symbol}")
+
+        # ─── Summary ───
+        print(f"\n  ── Per-type summary ──")
+        print(f"  Type 1 (outflow): {n_correct_t1}/{n_total_t1} "
+              f"({100 * n_correct_t1 / max(n_total_t1, 1):.1f}%)")
+        print(f"  Type 2 (inflow):  {n_correct_t2}/{n_total_t2} "
+              f"({100 * n_correct_t2 / max(n_total_t2, 1):.1f}%)")
+        print(f"  Type 5 (gradient):{n_correct_t5}/{n_total_t5} "
+              f"({100 * n_correct_t5 / max(n_total_t5, 1):.1f}%)")
+
+        n_total_all = n_total_t1 + n_total_t2 + n_total_t5
+        n_correct_all = n_correct_t1 + n_correct_t2 + n_correct_t5
+
+        print(f"\n  ── Grand total (all BCs) ──")
+        print(f"  Correct: {n_correct_all}/{n_total_all} "
+              f"({100 * n_correct_all / max(n_total_all, 1):.1f}%)\n")
+
+        # ─── Pressure statistics ───
+        flow = flownetwork.flow_rate  # adatta il nome
+        pcts = [0, 1, 5, 25, 50, 75, 95, 99, 100]
+
+        print(f"\n  ── Pressure statistics (Pa) ──")
+        p_percentiles = np.percentile(pressure, pcts)
+        for p, val in zip(pcts, p_percentiles):
+            label = "min" if p == 0 else "max" if p == 100 else f"p{p}"
+            print(f"    {label:>5s}: {val:.4f}")
+        print(f"    mean:  {pressure.mean():.4f}")
+        print(f"    std:   {pressure.std():.4f}")
 
 
 class PressureFlowSolverPyAMG(PressureFlowSolver):

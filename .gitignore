@@ -1,0 +1,6 @@
+testcases/testcase_local.py
+.idea/
+__pycache__/
+*.py[cod]
+*.egg-info/
+data/network/network_simulated*

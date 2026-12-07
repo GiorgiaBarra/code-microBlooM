@@ -77,7 +77,12 @@ PARAMETERS = MappingProxyType(
         # Write options
         "write_override_initial_graph": False,
         # Note: the extension of the output file is automatically added later in the function
-        "write_path_igraph": "data/network/network_simulated",
+        "max_hops": 3,  # how many hops to explore
+        "weight_type": "uniform",  # weight computation method
+        "gaussian_sigma": 2.0,  # only needed if weight_type
+        #        is "gaussian_hop" or
+        #        "gaussian_euclidean"
+
     }
 )
 

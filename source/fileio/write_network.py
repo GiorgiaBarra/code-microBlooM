@@ -124,7 +124,7 @@ class WriteNetworkVtp(WriteNetwork):
             noc = np.shape(array)[1]
             firstel = array[0][0]
             Nai = len(array)
-            Naj = np.ones(Nai, dtype=np.int) * noc
+            Naj = np.ones(Nai, dtype=int) * noc
         else:
             noc = 1
             firstel = array[0]
