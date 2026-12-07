@@ -1,7 +1,8 @@
 import numpy as np
 import pytest
 
-from source.bloodflowmodel.build_system import BoundaryType, DEFAULT_MAX_HOPS
+from source.bloodflowmodel.build_system import BoundaryType
+from source.bloodflowmodel.topological_bc import DEFAULT_MAX_HOPS
 from tests.network_factory import build_system, make_network
 
 CHAIN = [(0, 1), (1, 2), (2, 3), (3, 4)]

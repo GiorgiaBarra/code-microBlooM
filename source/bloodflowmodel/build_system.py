@@ -4,11 +4,9 @@ from collections import deque
 import numpy as np
 from scipy.sparse import csc_matrix
 from enum import IntEnum
-from typing import NamedTuple
 
-from source.bloodflowmodel.network_graph import (
-    GraphContext, VesselType, compute_pressure_potential, nodes_within_hops, pressure_rank, validate_vessel_types,
-)
+from source.bloodflowmodel.network_graph import GraphContext
+from source.bloodflowmodel.topological_bc import TopologicalBoundaryBuilder
 
 
 class BuildSystem(ABC):
@@ -51,15 +49,6 @@ class BoundaryType(IntEnum):
 # Boundary types whose value is estimated from nearby nodes (subset_nodes).
 TOPOLOGICAL_BOUNDARY_TYPES = (BoundaryType.WEIGHTED_AVERAGE, BoundaryType.GRADIENT_EXTRAPOLATION)
 
-# Default BFS radius, in edges, used to collect the reference nodes of type 3 and type 5 boundaries.
-DEFAULT_MAX_HOPS = 5
-
-# Number of edges of the boundary's own vessel type below which the type 5 stencil also accepts other vessel types.
-MIN_SAME_TYPE_STENCIL_EDGES = 5
-
-# Bounds on L_b / L_e, which rescales the pressure drop of a stencil edge to the length of the boundary edge.
-STENCIL_LENGTH_RATIO_BOUNDS = (0.2, 2.0)
-
 
 class _SparseRows:
     """Accumulates the (row, column, value) triplets of the matrix rows that replace conservation rows."""
@@ -85,225 +74,10 @@ def _boundaries_of_type(flownetwork, boundary_type):
     return flownetwork.boundary_vs[selected], flownetwork.boundary_val[selected]
 
 
-class _Anchor(NamedTuple):
-    """The neighbour v1 of a type 5 boundary node that the gradient is extrapolated from, and the edge joining them."""
-    node: int
-    edge_index: int
-    length: float
-
-
 class BuildSystemSparseCsc(BuildSystem):
     """
     Class for building a sparse linear system of equations (csc_matrix).
     """
-
-    def _compute_weight_by_dist(self, path_length):
-        weight_type = self._PARAMETERS.get("weight_type") or "uniform"
-
-        if weight_type == "uniform":
-            return 1.0
-
-        elif weight_type == "inverse_distance":
-            if path_length <= 0:
-                return 1.0
-            return 1.0 / path_length
-
-        elif weight_type == "gaussian_euclidean":
-            sigma = self._PARAMETERS.get("gaussian_sigma", 1.0)
-            return np.exp(-path_length ** 2 / (2 * sigma ** 2))
-
-        else:
-            raise ValueError(
-                f"Weight type '{weight_type}' not recognized!")
-
-    def _weighted_average_row(self, flownetwork, vid, val, max_hops, ctx, constraint_rows, rhs, strict):
-        """
-        Add the matrix row enforcing  P[vid] = sum_n (w_n / W) * P[n] + val,
-        i.e. vid is the weighted average of the subset nodes within max_hops.
-
-        Used both by the type 3 BC and as fallback for type 5 when no gradient
-        stencil can be built.
-
-        :param constraint_rows: _SparseRows collecting the rows that replace conservation rows
-        :param strict: if True, raise when no neighbour is found or when the
-                       weights sum to zero; if False, return False and leave
-                       the row untouched (legacy type 5 fallback behaviour).
-        :return: True if a row was added, False otherwise.
-        """
-        vid = int(vid)
-
-        neighbors, _ = nodes_within_hops(ctx, flownetwork.subset_nodes, vid, max_hops)
-
-        if len(neighbors) == 0:
-            if strict:
-                raise ValueError(
-                    f"Node {vid} (type 3): no subset nodes found "
-                    f"within {max_hops} hops!"
-                )
-            return False
-
-        dist_from_vid = ctx.distances_from(vid)
-
-        weights = np.array([
-            self._compute_weight_by_dist(dist_from_vid[int(n)])
-            for n in neighbors
-        ])
-        W = np.sum(weights)
-
-        if W == 0:
-            if strict:
-                raise ValueError(
-                    f"Node {vid} (type 3): sum of weights is zero!"
-                )
-            return False
-
-        constraint_rows.add(vid, vid, 1.0)
-        for neighbor, w in zip(neighbors, weights):
-            constraint_rows.add(vid, int(neighbor), -w / W)
-
-        rhs[vid] = val
-        return True
-
-    @staticmethod
-    def _find_anchor(flownetwork, vid, vessel_types, ctx):
-        """
-        Find the anchor of the gradient extrapolation: among the neighbours of vid with its own vessel type,
-        the one reached through the widest vessel.
-
-        :return: _Anchor, or None when vid has no neighbour of its vessel type or the edge to it is unusable
-        """
-        candidates = [n for n in ctx.neighbors.get(vid, []) if vessel_types[int(n)] == vessel_types[vid]]
-        if not candidates:
-            return None
-
-        anchor_node = candidates[0]
-        widest = 0
-        for n in candidates:
-            edge_index = ctx.edge_index_map.get((vid, int(n)))
-            if edge_index is not None:
-                diameter = float(flownetwork.diameter[edge_index])
-                if diameter > widest:
-                    widest = diameter
-                    anchor_node = n
-        anchor_node = int(anchor_node)
-
-        edge_index = ctx.edge_index_map.get((vid, anchor_node))
-        if edge_index is None:
-            return None
-        length = float(flownetwork.length[edge_index])
-        if length <= 0:
-            return None
-        return _Anchor(anchor_node, edge_index, length)
-
-    @staticmethod
-    def _stencil_edge_indices(flownetwork, anchor, stencil_nodes):
-        """
-        Indices of the edges joining two stencil nodes, leaving out the boundary edge itself and
-        the edges touching the anchor.
-        """
-        indices = []
-        for i, (u, v) in enumerate(flownetwork.edge_list):
-            u, v = int(u), int(v)
-            if i == anchor.edge_index or anchor.node in (u, v):
-                continue
-            if u not in stencil_nodes or v not in stencil_nodes:
-                continue
-            if float(flownetwork.length[i]) <= 0:
-                continue
-            indices.append(i)
-        return indices
-
-    @staticmethod
-    def _orient_edge(u, v, vessel_types, potential):
-        """
-        Order the end nodes of an edge by pressure. The vessel hierarchy decides when the two vessel types
-        differ, the pressure potential when they are equal.
-
-        :return: (close_node, far_node), far_node being the one at higher pressure
-        """
-        rank_u = pressure_rank(vessel_types, u)
-        rank_v = pressure_rank(vessel_types, v)
-        u_is_far = rank_u > rank_v if rank_u != rank_v else potential[u] >= potential[v]
-        return (v, u) if u_is_far else (u, v)
-
-    def _stencil_edges(self, flownetwork, edge_indices, vessel_types, potential, dist_from_vid, only_vessel_type):
-        """
-        Oriented, weighted stencil edges as (close_node, far_node, edge_length, weight) tuples.
-
-        :param only_vessel_type: keep only the edges whose two end nodes have this vessel type, or all if None
-        """
-        edges = []
-        for i in edge_indices:
-            u, v = int(flownetwork.edge_list[i][0]), int(flownetwork.edge_list[i][1])
-            if only_vessel_type is not None and (
-                    vessel_types[u] != only_vessel_type or vessel_types[v] != only_vessel_type):
-                continue
-
-            close_node, far_node = self._orient_edge(u, v, vessel_types, potential)
-            weight_u = self._compute_weight_by_dist(dist_from_vid[u])
-            weight_v = self._compute_weight_by_dist(dist_from_vid[v])
-            edges.append((close_node, far_node, float(flownetwork.length[i]), (weight_u + weight_v) / 2.0))
-        return edges
-
-    @staticmethod
-    def _gradient_coefficients(vid, anchor, edges, is_vein):
-        """
-        Coefficients of the matrix row  P[vid] - P[anchor] -+ sum_e c_e * (P[far_e] - P[close_e]),
-        where c_e is the weight share of edge e, rescaled by the ratio of the boundary edge length to
-        the length of e. The sign is flipped for veins, whose pressure rises towards the boundary.
-
-        :return: {node: coefficient}, or None when the stencil weights sum to zero
-        """
-        total_weight = sum(weight for _, _, _, weight in edges)
-        if total_weight == 0:
-            return None
-
-        coeffs = {vid: 1.0}
-        coeffs[anchor.node] = coeffs.get(anchor.node, 0.0) - 1.0
-
-        sign = -1.0 if is_vein else 1.0
-        for close_node, far_node, edge_length, weight in edges:
-            ratio = np.clip(anchor.length / edge_length, *STENCIL_LENGTH_RATIO_BOUNDS)
-            c = ratio * weight / total_weight
-            coeffs[far_node] = coeffs.get(far_node, 0.0) + sign * c
-            coeffs[close_node] = coeffs.get(close_node, 0.0) - sign * c
-
-        return coeffs
-
-    def _compute_hierarchical_gradient_coeffs(self, flownetwork, vid, max_hops, pressure_potential, vessel_types,
-                                              ctx):
-        """
-        Row of the type 5 constraint of vid: its pressure is the pressure of its anchor extrapolated by the
-        local pressure drop, estimated from the edges between the reference nodes within max_hops.
-
-        Edges of vid's own vessel type are preferred; other types are used when there are too few of them.
-
-        :param vessel_types: integer vessel type per node, already validated
-        :return: {node: coefficient}, or None when no stencil can be built
-        """
-        vid = int(vid)
-
-        anchor = self._find_anchor(flownetwork, vid, vessel_types, ctx)
-        if anchor is None:
-            return None
-
-        neighbors, _ = nodes_within_hops(ctx, flownetwork.subset_nodes, vid, max_hops)
-        if len(neighbors) < 2:
-            return None
-        stencil_nodes = {int(n) for n in neighbors} | {anchor.node}
-
-        edge_indices = self._stencil_edge_indices(flownetwork, anchor, stencil_nodes)
-        dist_from_vid = ctx.distances_from(vid)
-
-        edges = self._stencil_edges(flownetwork, edge_indices, vessel_types, pressure_potential, dist_from_vid,
-                                    only_vessel_type=vessel_types[vid])
-        if len(edges) < MIN_SAME_TYPE_STENCIL_EDGES:
-            edges = self._stencil_edges(flownetwork, edge_indices, vessel_types, pressure_potential, dist_from_vid,
-                                        only_vessel_type=None)
-        if len(edges) == 0:
-            return None
-
-        return self._gradient_coefficients(vid, anchor, edges, is_vein=vessel_types[vid] == VesselType.VEIN)
 
     def _check_type1_anchor_per_component(self, flownetwork, ctx, vs_type_1):
         """
@@ -428,54 +202,13 @@ class BuildSystemSparseCsc(BuildSystem):
         vertices, values = _boundaries_of_type(flownetwork, BoundaryType.FIXED_FLOW_RATE)
         rhs[vertices] = values
 
-    def _add_weighted_average_rows(self, flownetwork, ctx, constraint_rows, rhs):
-        """Type 3: replace the row of each node by the weighted average of its reference nodes."""
-        max_hops = self._PARAMETERS.get("max_hops", DEFAULT_MAX_HOPS)
+    def _add_topological_rows(self, flownetwork, ctx, constraint_rows, rhs):
+        """Types 3 and 5: replace the row of each node by a constraint estimated from the nearby network."""
+        topological = TopologicalBoundaryBuilder.from_parameters(self._PARAMETERS)
         vertices, values = _boundaries_of_type(flownetwork, BoundaryType.WEIGHTED_AVERAGE)
-        for vid, val in zip(vertices, values):
-            self._weighted_average_row(flownetwork, vid, val, max_hops, ctx, constraint_rows, rhs, strict=True)
-
-    def _add_gradient_rows(self, flownetwork, ctx, constraint_rows, rhs):
-        """
-        Type 5: replace the row of each node by its extrapolated gradient constraint, or by the weighted
-        average of its reference nodes when no gradient stencil can be built.
-        """
+        topological.add_weighted_average_rows(flownetwork, vertices, values, ctx, constraint_rows, rhs)
         vertices, values = _boundaries_of_type(flownetwork, BoundaryType.GRADIENT_EXTRAPOLATION)
-        if len(vertices) == 0:
-            return
-
-        validate_vessel_types(flownetwork)
-        vessel_types = np.asarray(flownetwork.vessel_type).astype(int)
-        pressure_potential = compute_pressure_potential(vessel_types, ctx)
-        max_hops = self._PARAMETERS.get("max_hops", DEFAULT_MAX_HOPS)
-
-        for vid, val in zip(vertices, values):
-            vid = int(vid)
-            coeffs = self._compute_hierarchical_gradient_coeffs(
-                flownetwork, vid, max_hops, pressure_potential, vessel_types, ctx
-            )
-            if coeffs is None:
-                self._add_weighted_average_fallback(flownetwork, vid, val, max_hops, ctx, constraint_rows, rhs)
-                continue
-
-            for node_id, coeff in coeffs.items():
-                if coeff != 0.0:
-                    constraint_rows.add(vid, int(node_id), coeff)
-            rhs[vid] = val
-
-    def _add_weighted_average_fallback(self, flownetwork, vid, val, max_hops, ctx, constraint_rows, rhs):
-        """Replace a type 5 row by the type 3 weighted average, raising if even that cannot be built."""
-        appended = self._weighted_average_row(
-            flownetwork, vid, val, max_hops, ctx, constraint_rows, rhs, strict=False
-        )
-        if not appended:
-            raise ValueError(
-                f"Node {vid} (type 5): neither a gradient stencil "
-                f"nor a weighted-average fallback could be built "
-                f"(no subset node within {max_hops} hops, or all "
-                f"weights are zero). Its matrix row would be "
-                f"empty, making the system singular."
-            )
+        topological.add_gradient_rows(flownetwork, vertices, values, ctx, constraint_rows, rhs)
 
     def build_linear_system(self, flownetwork):
         """
@@ -502,8 +235,7 @@ class BuildSystemSparseCsc(BuildSystem):
         constraint_rows = _SparseRows()
         self._add_fixed_pressure_rows(flownetwork, constraint_rows, rhs)
         self._set_flow_rates(flownetwork, rhs)
-        self._add_weighted_average_rows(flownetwork, ctx, constraint_rows, rhs)
-        self._add_gradient_rows(flownetwork, ctx, constraint_rows, rhs)
+        self._add_topological_rows(flownetwork, ctx, constraint_rows, rhs)
 
         constraint_row, constraint_col, constraint_data = constraint_rows.arrays()
         flownetwork.system_matrix = csc_matrix(
