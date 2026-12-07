@@ -5,6 +5,7 @@ import numpy as np
 from scipy.sparse import csc_matrix
 import heapq
 from enum import IntEnum
+from typing import NamedTuple
 
 
 class BuildSystem(ABC):
@@ -107,6 +108,18 @@ def _boundaries_of_type(flownetwork, boundary_type):
     return flownetwork.boundary_vs[selected], flownetwork.boundary_val[selected]
 
 
+class _Anchor(NamedTuple):
+    """The neighbour v1 of a type 5 boundary node that the gradient is extrapolated from, and the edge joining them."""
+    node: int
+    edge_index: int
+    length: float
+
+
+def _pressure_rank(vessel_types, node):
+    """Relative pressure rank of a node (artery > capillary > vein); unknown vessel types count as capillaries."""
+    return PRESSURE_RANK.get(int(vessel_types[node]), DEFAULT_PRESSURE_RANK)
+
+
 class _GraphContext:
     """
     Read-only view of the network topology, built once per
@@ -145,6 +158,27 @@ class _GraphContext:
             self.edge_index_map[(v, u)] = i
 
         self.dist_cache = {}
+
+
+def _dijkstra(ctx, sources):
+    """Shortest-path length from the nearest source node to every node, inf where none can be reached."""
+    dist = np.full(ctx.n_nodes, np.inf)
+    heap = []
+    for source in sources:
+        dist[source] = 0.0
+        heapq.heappush(heap, (0.0, source))
+
+    while heap:
+        d, u = heapq.heappop(heap)
+        if d > dist[u]:
+            continue
+        for v, w in ctx.weighted_neighbors.get(u, []):
+            nd = d + w
+            if nd < dist[v]:
+                dist[v] = nd
+                heapq.heappush(heap, (nd, v))
+
+    return dist
 
 
 class BuildSystemSparseCsc(BuildSystem):
@@ -202,20 +236,7 @@ class BuildSystemSparseCsc(BuildSystem):
         if cached is not None:
             return cached
 
-        dist = np.full(ctx.n_nodes, np.inf)
-        dist[vid] = 0.0
-        heap = [(0.0, vid)]
-
-        while heap:
-            d, u = heapq.heappop(heap)
-            if d > dist[u]:
-                continue
-            for v, w in ctx.weighted_neighbors.get(u, []):
-                nd = d + w
-                if nd < dist[v]:
-                    dist[v] = nd
-                    heapq.heappush(heap, (nd, v))
-
+        dist = _dijkstra(ctx, [vid])
         dist.setflags(write=False)
         ctx.dist_cache[vid] = dist
         return dist
@@ -329,7 +350,8 @@ class BuildSystemSparseCsc(BuildSystem):
                 )
 
 
-    def _compute_pressure_potential(self, flownetwork, ctx):
+    @staticmethod
+    def _compute_pressure_potential(vessel_types, ctx):
         """
         Pressure potential of every node:
             potential[node] = dist_to_vein[node] - dist_to_artery[node]
@@ -343,29 +365,8 @@ class BuildSystemSparseCsc(BuildSystem):
 
         :return: array of shape (n_nodes,), one value per node
         """
-        def multi_source_dijkstra(source_type):
-            dist = np.full(ctx.n_nodes, np.inf)
-            heap = []
-
-            for node_id in range(ctx.n_nodes):
-                if int(flownetwork.vessel_type[node_id]) == source_type:
-                    dist[node_id] = 0.0
-                    heapq.heappush(heap, (0.0, node_id))
-
-            while heap:
-                d, u = heapq.heappop(heap)
-                if d > dist[u]:
-                    continue
-                for v, w in ctx.weighted_neighbors.get(u, []):
-                    nd = d + w
-                    if nd < dist[v]:
-                        dist[v] = nd
-                        heapq.heappush(heap, (nd, v))
-
-            return dist
-
-        dist_to_artery = multi_source_dijkstra(VesselType.ARTERY)
-        dist_to_vein = multi_source_dijkstra(VesselType.VEIN)
+        dist_to_artery = _dijkstra(ctx, np.flatnonzero(vessel_types == VesselType.ARTERY).tolist())
+        dist_to_vein = _dijkstra(ctx, np.flatnonzero(vessel_types == VesselType.VEIN).tolist())
 
         potential = dist_to_vein - dist_to_artery
 
@@ -381,179 +382,146 @@ class BuildSystemSparseCsc(BuildSystem):
 
         return potential
 
+    @staticmethod
+    def _find_anchor(flownetwork, vid, vessel_types, ctx):
+        """
+        Find the anchor of the gradient extrapolation: among the neighbours of vid with its own vessel type,
+        the one reached through the widest vessel.
 
-    def _compute_hierarchical_gradient_coeffs(self, flownetwork,
-                                             vid, max_hops, pressure_potential, ctx):
-        vid = int(vid)
-        edge_list = flownetwork.edge_list
-        length = flownetwork.length
-
-        def get_node_rank(node_id):
-            """Pressure rank of a node; unknown/missing types -> capillary."""
-            if hasattr(flownetwork, 'vessel_type') and flownetwork.vessel_type is not None:
-                vtype = flownetwork.vessel_type[node_id]
-                return PRESSURE_RANK.get(int(vtype), DEFAULT_PRESSURE_RANK)
-            return DEFAULT_PRESSURE_RANK
-
-        potential = pressure_potential
-
-        # ----------------------------------------------------------------
-        # Step 1: Build adjacency & find v1 and L_b
-        # ----------------------------------------------------------------
-
-        direct_neighbors = ctx.neighbors.get(vid, [])
-        if len(direct_neighbors) == 0:
+        :return: _Anchor, or None when vid has no neighbour of its vessel type or the edge to it is unusable
+        """
+        candidates = [n for n in ctx.neighbors.get(vid, []) if vessel_types[int(n)] == vessel_types[vid]]
+        if not candidates:
             return None
 
-        boundary_type = None
-        if hasattr(flownetwork, 'vessel_type') and flownetwork.vessel_type is not None:
-            boundary_type = flownetwork.vessel_type[vid]
+        anchor_node = candidates[0]
+        widest = 0
+        for n in candidates:
+            edge_index = ctx.edge_index_map.get((vid, int(n)))
+            if edge_index is not None:
+                diameter = float(flownetwork.diameter[edge_index])
+                if diameter > widest:
+                    widest = diameter
+                    anchor_node = n
+        anchor_node = int(anchor_node)
 
-        if len(direct_neighbors) == 1:
-            v1 = int(direct_neighbors[0])
-            if (hasattr(flownetwork, 'vessel_type') and
-                    flownetwork.vessel_type is not None and
-                    int(flownetwork.vessel_type[v1]) != int(boundary_type)):
-                return None
-        else:
-            same_type = [
-                n for n in direct_neighbors
-                if hasattr(flownetwork, 'vessel_type') and
-                   flownetwork.vessel_type is not None and
-                   flownetwork.vessel_type[int(n)] == boundary_type
-            ]
-
-            if len(same_type) == 0:
-                return None
-
-            candidates = same_type
-
-            best_v1 = candidates[0]
-            best_diam = 0
-            for n in candidates:
-                eidx = ctx.edge_index_map.get((vid, int(n)))
-                if eidx is not None:
-                    d = float(flownetwork.diameter[eidx])
-                    if d > best_diam:
-                        best_diam = d
-                        best_v1 = n
-            v1 = int(best_v1)
-
-        eidx_b = ctx.edge_index_map.get((vid, v1))
-        if eidx_b is None:
+        edge_index = ctx.edge_index_map.get((vid, anchor_node))
+        if edge_index is None:
             return None
-        L_b = float(length[eidx_b])
-        if L_b <= 0:
+        length = float(flownetwork.length[edge_index])
+        if length <= 0:
             return None
+        return _Anchor(anchor_node, edge_index, length)
 
-        # ----------------------------------------------------------------
-        # Step 2: Find subset nodes within max_hops
-        # ----------------------------------------------------------------
-        neighbors, _ = self._get_nodes_within_hops(flownetwork, vid, max_hops, ctx)
-        if len(neighbors) < 2:
-            return None
+    @staticmethod
+    def _stencil_edge_indices(flownetwork, anchor, stencil_nodes):
+        """
+        Indices of the edges joining two stencil nodes, leaving out the boundary edge itself and
+        the edges touching the anchor.
+        """
+        indices = []
+        for i, (u, v) in enumerate(flownetwork.edge_list):
+            u, v = int(u), int(v)
+            if i == anchor.edge_index or anchor.node in (u, v):
+                continue
+            if u not in stencil_nodes or v not in stencil_nodes:
+                continue
+            if float(flownetwork.length[i]) <= 0:
+                continue
+            indices.append(i)
+        return indices
 
-        subset_set = set(int(n) for n in neighbors)
-        subset_set.add(v1)
+    @staticmethod
+    def _orient_edge(u, v, vessel_types, potential):
+        """
+        Order the end nodes of an edge by pressure. The vessel hierarchy decides when the two vessel types
+        differ, the pressure potential when they are equal.
 
-        # ----------------------------------------------------------------
-        # Step 3: Collect edges and orient them
-        # ----------------------------------------------------------------
-        dist_from_vid = self._compute_dist_from_vid(vid, ctx)
+        :return: (close_node, far_node), far_node being the one at higher pressure
+        """
+        rank_u = _pressure_rank(vessel_types, u)
+        rank_v = _pressure_rank(vessel_types, v)
+        u_is_far = rank_u > rank_v if rank_u != rank_v else potential[u] >= potential[v]
+        return (v, u) if u_is_far else (u, v)
 
-        def collect_edges(same_type_only):
-            edges = []
-            for i, e in enumerate(edge_list):
-                if i == eidx_b:
-                    continue
-                u, v = int(e[0]), int(e[1])
+    def _stencil_edges(self, flownetwork, edge_indices, vessel_types, potential, dist_from_vid, only_vessel_type):
+        """
+        Oriented, weighted stencil edges as (close_node, far_node, edge_length, weight) tuples.
 
-                if u == v1 or v == v1:
-                    continue
+        :param only_vessel_type: keep only the edges whose two end nodes have this vessel type, or all if None
+        """
+        edges = []
+        for i in edge_indices:
+            u, v = int(flownetwork.edge_list[i][0]), int(flownetwork.edge_list[i][1])
+            if only_vessel_type is not None and (
+                    vessel_types[u] != only_vessel_type or vessel_types[v] != only_vessel_type):
+                continue
 
-                if u not in subset_set or v not in subset_set:
-                    continue
+            close_node, far_node = self._orient_edge(u, v, vessel_types, potential)
+            weight_u = self._compute_weight_by_dist(dist_from_vid[u])
+            weight_v = self._compute_weight_by_dist(dist_from_vid[v])
+            edges.append((close_node, far_node, float(flownetwork.length[i]), (weight_u + weight_v) / 2.0))
+        return edges
 
-                L_e = float(length[i])
-                if L_e <= 0:
-                    continue
+    @staticmethod
+    def _gradient_coefficients(vid, anchor, edges, is_vein):
+        """
+        Coefficients of the matrix row  P[vid] - P[anchor] -+ sum_e c_e * (P[far_e] - P[close_e]),
+        where c_e is the weight share of edge e, rescaled by the ratio of the boundary edge length to
+        the length of e. The sign is flipped for veins, whose pressure rises towards the boundary.
 
-                if same_type_only and boundary_type is not None:
-                    if hasattr(flownetwork, 'vessel_type') and \
-                            flownetwork.vessel_type is not None:
-                        type_u = flownetwork.vessel_type[u]
-                        type_v = flownetwork.vessel_type[v]
-                        if type_u != boundary_type or type_v != boundary_type:
-                            continue
-
-                # ---- Orient edge: far_node = high pressure, close_node = low pressure ----
-                rank_u = get_node_rank(u)
-                rank_v = get_node_rank(v)
-
-                if rank_u != rank_v:
-                    # Hierarchical: higher rank → higher pressure
-                    if rank_u > rank_v:
-                        far_node = u
-                        close_node = v
-                    else:
-                        far_node = v
-                        close_node = u
-                else:
-                    # Same type: potential decides
-                    if potential[u] >= potential[v]:
-                        far_node = u
-                        close_node = v
-                    else:
-                        far_node = v
-                        close_node = u
-
-                d_u = dist_from_vid[u]
-                d_v = dist_from_vid[v]
-
-                w_u = self._compute_weight_by_dist(d_u)
-                w_v = self._compute_weight_by_dist(d_v)
-                w = (w_u + w_v) / 2.0
-
-                edges.append((close_node, far_node, L_e, w))
-
-            return edges
-
-        edge_data = collect_edges(same_type_only=True)
-        if len(edge_data) < MIN_SAME_TYPE_STENCIL_EDGES:
-            edge_data = collect_edges(same_type_only=False)
-        if len(edge_data) == 0:
-            return None
-
-        # ----------------------------------------------------------------
-        # Step 4: Build gradient coefficients
-        # ----------------------------------------------------------------
-        total_weight = sum(w for _, _, _, w in edge_data)
+        :return: {node: coefficient}, or None when the stencil weights sum to zero
+        """
+        total_weight = sum(weight for _, _, _, weight in edges)
         if total_weight == 0:
             return None
 
-        coeffs = {}
-        coeffs[vid] = 1.0
-        coeffs[v1] = coeffs.get(v1, 0.0) - 1.0
+        coeffs = {vid: 1.0}
+        coeffs[anchor.node] = coeffs.get(anchor.node, 0.0) - 1.0
 
-        is_vein = (boundary_type is not None
-                   and int(boundary_type) == VesselType.VEIN)
-
-        for close_node, far_node, L_e, w in edge_data:
-            ratio = L_b / L_e
-            ratio = np.clip(ratio, *STENCIL_LENGTH_RATIO_BOUNDS)
-            c = ratio * w / total_weight
-
-            if is_vein:
-                # Veins: flip the sign -> P_vid > P_v1
-                coeffs[far_node] = coeffs.get(far_node, 0.0) - c
-                coeffs[close_node] = coeffs.get(close_node, 0.0) + c
-            else:
-                # Arteries / capillaries: keep -> P_vid < P_v1
-                coeffs[far_node] = coeffs.get(far_node, 0.0) + c
-                coeffs[close_node] = coeffs.get(close_node, 0.0) - c
+        sign = -1.0 if is_vein else 1.0
+        for close_node, far_node, edge_length, weight in edges:
+            ratio = np.clip(anchor.length / edge_length, *STENCIL_LENGTH_RATIO_BOUNDS)
+            c = ratio * weight / total_weight
+            coeffs[far_node] = coeffs.get(far_node, 0.0) + sign * c
+            coeffs[close_node] = coeffs.get(close_node, 0.0) - sign * c
 
         return coeffs
 
+    def _compute_hierarchical_gradient_coeffs(self, flownetwork, vid, max_hops, pressure_potential, vessel_types,
+                                              ctx):
+        """
+        Row of the type 5 constraint of vid: its pressure is the pressure of its anchor extrapolated by the
+        local pressure drop, estimated from the edges between the reference nodes within max_hops.
+
+        Edges of vid's own vessel type are preferred; other types are used when there are too few of them.
+
+        :param vessel_types: integer vessel type per node, already validated
+        :return: {node: coefficient}, or None when no stencil can be built
+        """
+        vid = int(vid)
+
+        anchor = self._find_anchor(flownetwork, vid, vessel_types, ctx)
+        if anchor is None:
+            return None
+
+        neighbors, _ = self._get_nodes_within_hops(flownetwork, vid, max_hops, ctx)
+        if len(neighbors) < 2:
+            return None
+        stencil_nodes = {int(n) for n in neighbors} | {anchor.node}
+
+        edge_indices = self._stencil_edge_indices(flownetwork, anchor, stencil_nodes)
+        dist_from_vid = self._compute_dist_from_vid(vid, ctx)
+
+        edges = self._stencil_edges(flownetwork, edge_indices, vessel_types, pressure_potential, dist_from_vid,
+                                    only_vessel_type=vessel_types[vid])
+        if len(edges) < MIN_SAME_TYPE_STENCIL_EDGES:
+            edges = self._stencil_edges(flownetwork, edge_indices, vessel_types, pressure_potential, dist_from_vid,
+                                        only_vessel_type=None)
+        if len(edges) == 0:
+            return None
+
+        return self._gradient_coefficients(vid, anchor, edges, is_vein=vessel_types[vid] == VesselType.VEIN)
 
     def _check_type1_anchor_per_component(self, flownetwork, ctx, vs_type_1):
         """
@@ -696,12 +664,15 @@ class BuildSystemSparseCsc(BuildSystem):
             return
 
         self._validate_vessel_types(flownetwork)
-        pressure_potential = self._compute_pressure_potential(flownetwork, ctx)
+        vessel_types = np.asarray(flownetwork.vessel_type).astype(int)
+        pressure_potential = self._compute_pressure_potential(vessel_types, ctx)
         max_hops = self._PARAMETERS.get("max_hops", DEFAULT_MAX_HOPS)
 
         for vid, val in zip(vertices, values):
             vid = int(vid)
-            coeffs = self._compute_hierarchical_gradient_coeffs(flownetwork, vid, max_hops, pressure_potential, ctx)
+            coeffs = self._compute_hierarchical_gradient_coeffs(
+                flownetwork, vid, max_hops, pressure_potential, vessel_types, ctx
+            )
             if coeffs is None:
                 self._add_weighted_average_fallback(flownetwork, vid, val, max_hops, ctx, constraint_rows, rhs)
                 continue
