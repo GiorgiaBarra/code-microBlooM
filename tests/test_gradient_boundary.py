@@ -1,34 +1,14 @@
 import numpy as np
 import pytest
 
-from source.bloodflowmodel.build_system import (
-    BoundaryType, BuildSystemSparseCsc, DEFAULT_PRESSURE_RANK, PRESSURE_RANK, VesselType, _Anchor, _dijkstra,
-    _GraphContext, _pressure_rank,
-)
+from source.bloodflowmodel.build_system import BoundaryType, BuildSystemSparseCsc, _Anchor
+from source.bloodflowmodel.network_graph import GraphContext, VesselType
 from tests.network_factory import build_system, make_network
 
 FIXED_PRESSURE = BoundaryType.FIXED_PRESSURE
 GRADIENT = BoundaryType.GRADIENT_EXTRAPOLATION
 ARTERY, CAPILLARY, VEIN = VesselType.ARTERY, VesselType.CAPILLARY, VesselType.VEIN
 CHAIN6 = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6)]
-
-
-def test_dijkstra_measures_path_length_from_the_nearest_source():
-    network = make_network([(0, 1), (1, 2), (2, 3)], [(0, FIXED_PRESSURE, 0.0)], lengths=[1, 2, 3])
-    ctx = _GraphContext(network)
-    assert _dijkstra(ctx, [0]).tolist() == [0.0, 1.0, 3.0, 6.0]
-    assert _dijkstra(ctx, [0, 3]).tolist() == [0.0, 1.0, 3.0, 0.0]
-
-
-def test_dijkstra_gives_infinity_to_unreachable_nodes():
-    network = make_network([(0, 1), (2, 3)], [(0, FIXED_PRESSURE, 0.0)])
-    assert _dijkstra(_GraphContext(network), [0]).tolist() == [0.0, 1.0, np.inf, np.inf]
-
-
-def test_unknown_vessel_types_rank_as_capillaries():
-    vessel_types = np.array([ARTERY, VEIN, 9])
-    assert [_pressure_rank(vessel_types, n) for n in range(3)] == [PRESSURE_RANK[ARTERY], PRESSURE_RANK[VEIN],
-                                                                   DEFAULT_PRESSURE_RANK]
 
 
 def test_edge_between_different_vessel_types_is_oriented_by_the_hierarchy():
@@ -47,14 +27,14 @@ def test_anchor_is_the_widest_neighbour_of_the_same_vessel_type():
     network = make_network([(0, 1), (0, 2), (0, 3)], [(1, FIXED_PRESSURE, 0.0)], diameters=[1, 5, 9],
                            lengths=[2, 3, 4])
     vessel_types = np.array([ARTERY, ARTERY, ARTERY, VEIN])
-    anchor = BuildSystemSparseCsc._find_anchor(network, 0, vessel_types, _GraphContext(network))
+    anchor = BuildSystemSparseCsc._find_anchor(network, 0, vessel_types, GraphContext(network))
     assert anchor == _Anchor(node=2, edge_index=1, length=3.0)
 
 
 def test_there_is_no_anchor_without_a_neighbour_of_the_same_vessel_type():
     network = make_network([(0, 1)], [(1, FIXED_PRESSURE, 0.0)])
     vessel_types = np.array([ARTERY, CAPILLARY])
-    assert BuildSystemSparseCsc._find_anchor(network, 0, vessel_types, _GraphContext(network)) is None
+    assert BuildSystemSparseCsc._find_anchor(network, 0, vessel_types, GraphContext(network)) is None
 
 
 def test_arterial_gradient_row_extrapolates_the_mean_pressure_drop_beyond_the_anchor():
