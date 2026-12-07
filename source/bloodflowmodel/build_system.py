@@ -6,6 +6,7 @@ from scipy.sparse import csc_matrix
 import heapq
 from enum import IntEnum
 
+
 class BuildSystem(ABC):
     """
     Abstract base class for the implementations related to building the linear system of equations
@@ -53,6 +54,34 @@ PRESSURE_RANK = MappingProxyType({
 
 # Nodes whose type is not in PRESSURE_RANK are treated as capillaries.
 DEFAULT_PRESSURE_RANK = PRESSURE_RANK[VesselType.CAPILLARY]
+
+
+class BoundaryType(IntEnum):
+    """
+    Boundary condition code as stored in flownetwork.boundary_type.
+
+    These codes are unrelated to VesselType, despite the overlapping numbers.
+    Code 4 belonged to a discarded approach and is deliberately absent: it is
+    rejected as an unknown boundary type.
+    """
+    FIXED_PRESSURE = 1
+    FIXED_FLOW_RATE = 2
+    WEIGHTED_AVERAGE = 3
+    GRADIENT_EXTRAPOLATION = 5
+
+
+# Boundary types whose value is estimated from nearby nodes (subset_nodes).
+TOPOLOGICAL_BOUNDARY_TYPES = (BoundaryType.WEIGHTED_AVERAGE, BoundaryType.GRADIENT_EXTRAPOLATION)
+
+# Default BFS radius, in edges, used to collect the reference nodes of type 3 and type 5 boundaries.
+DEFAULT_MAX_HOPS = 5
+
+# Number of edges of the boundary's own vessel type below which the type 5 stencil also accepts other vessel types.
+MIN_SAME_TYPE_STENCIL_EDGES = 5
+
+# Bounds on L_b / L_e, which rescales the pressure drop of a stencil edge to the length of the boundary edge.
+STENCIL_LENGTH_RATIO_BOUNDS = (0.2, 2.0)
+
 
 class _GraphContext:
     """
@@ -334,7 +363,7 @@ class BuildSystemSparseCsc(BuildSystem):
         return potential
 
 
-    def _compute_hierachical_gradient_coeffs(self, flownetwork,
+    def _compute_hierarchical_gradient_coeffs(self, flownetwork,
                                              vid, max_hops, pressure_potential, ctx):
         vid = int(vid)
         edge_list = flownetwork.edge_list
@@ -471,7 +500,7 @@ class BuildSystemSparseCsc(BuildSystem):
             return edges
 
         edge_data = collect_edges(same_type_only=True)
-        if len(edge_data) < 5 :
+        if len(edge_data) < MIN_SAME_TYPE_STENCIL_EDGES:
             edge_data = collect_edges(same_type_only=False)
         if len(edge_data) == 0:
             return None
@@ -492,7 +521,7 @@ class BuildSystemSparseCsc(BuildSystem):
 
         for close_node, far_node, L_e, w in edge_data:
             ratio = L_b / L_e
-            ratio = np.clip(ratio, 0.2, 2.0)
+            ratio = np.clip(ratio, *STENCIL_LENGTH_RATIO_BOUNDS)
             c = ratio * w / total_weight
 
             if is_vein:
@@ -588,12 +617,12 @@ class BuildSystemSparseCsc(BuildSystem):
         boundary_values = flownetwork.boundary_val
         boundary_types = flownetwork.boundary_type
 
-        known_types = {1, 2, 3, 5}
+        known_types = {int(t) for t in BoundaryType}
         unknown = set(np.unique(boundary_types).tolist()) - known_types
         if unknown:
             raise ValueError(f"Unknown boundary_type(s) {sorted(unknown)} found.")
 
-        needs_subset = np.any(np.isin(boundary_types, [3, 5]))
+        needs_subset = np.any(np.isin(boundary_types, TOPOLOGICAL_BOUNDARY_TYPES))
         if needs_subset and flownetwork.subset_nodes is None:
             all_nodes = np.arange(flownetwork.nr_of_vs)
             boundary_set = set(flownetwork.boundary_vs)
@@ -622,7 +651,7 @@ class BuildSystemSparseCsc(BuildSystem):
                 f"{bad_edges.tolist()}."
             )
 
-        needs_subset = np.any(np.isin(boundary_types, [3, 5]))
+        needs_subset = np.any(np.isin(boundary_types, TOPOLOGICAL_BOUNDARY_TYPES))
         if needs_subset and flownetwork.subset_nodes is None:
             all_nodes = np.arange(flownetwork.nr_of_vs)
             boundary_set = set(flownetwork.boundary_vs)
@@ -633,7 +662,7 @@ class BuildSystemSparseCsc(BuildSystem):
         # =================================================
         # PHASE 2a: Type 1 BC - Fixed pressure
         # =================================================
-        vs_type_1 = boundary_vertices[boundary_types == 1]
+        vs_type_1 = boundary_vertices[boundary_types == BoundaryType.FIXED_PRESSURE]
 
         # Clear the Laplacian rows of all Dirichlet nodes in a single pass,
         # then add the unit diagonal.
@@ -643,27 +672,28 @@ class BuildSystemSparseCsc(BuildSystem):
         col = np.append(col, vs_type_1)
         data = np.append(data, np.ones(vs_type_1.size))
 
-        rhs[vs_type_1] = boundary_values[boundary_types == 1]
+        rhs[vs_type_1] = boundary_values[boundary_types == BoundaryType.FIXED_PRESSURE]
 
         # =================================================
         # PHASE 2b: Type 2 BC - Fixed flow rate
         # =================================================
-        rhs[boundary_vertices[boundary_types == 2]] = boundary_values[boundary_types == 2]
+        is_type_2 = boundary_types == BoundaryType.FIXED_FLOW_RATE
+        rhs[boundary_vertices[is_type_2]] = boundary_values[is_type_2]
 
         new_rows = []
         new_cols = []
         new_data = []
 
-        max_hops = self._PARAMETERS.get("max_hops", 5)
+        max_hops = self._PARAMETERS.get("max_hops", DEFAULT_MAX_HOPS)
 
         # =================================================
         # PHASE 2c: Type 3 BC - Weighted average
         # =================================================
         # Clear the Laplacian rows before appending the averaging rows.
-        data[np.isin(row, boundary_vertices[boundary_types == 3])] = 0.0
+        data[np.isin(row, boundary_vertices[boundary_types == BoundaryType.WEIGHTED_AVERAGE])] = 0.0
 
         for vid, val, btype in zip(boundary_vertices, boundary_values, boundary_types):
-            if btype != 3:
+            if btype != BoundaryType.WEIGHTED_AVERAGE:
                 continue
 
             self._weighted_average_row(
@@ -676,20 +706,20 @@ class BuildSystemSparseCsc(BuildSystem):
         # PHASE 2e: Type 5 BC - Edge gradient (substitution)
         #   Uses subset_nodes (like Type 3) + vessel type
         # =================================================
-        if np.any(boundary_types == 5):
-            data[np.isin(row, boundary_vertices[boundary_types == 5])] = 0.0
+        if np.any(boundary_types == BoundaryType.GRADIENT_EXTRAPOLATION):
+            data[np.isin(row, boundary_vertices[boundary_types == BoundaryType.GRADIENT_EXTRAPOLATION])] = 0.0
 
             self._validate_vessel_types(flownetwork)
             pressure_potential = self._compute_pressure_potential(flownetwork, ctx)
             for vid, val, btype in zip(
                     boundary_vertices, boundary_values, boundary_types
             ):
-                if btype != 5:
+                if btype != BoundaryType.GRADIENT_EXTRAPOLATION:
                     continue
 
                 vid = int(vid)
 
-                coeffs = self._compute_hierachical_gradient_coeffs(
+                coeffs = self._compute_hierarchical_gradient_coeffs(
                     flownetwork, vid, max_hops, pressure_potential, ctx
                 )
 
