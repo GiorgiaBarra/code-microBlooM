@@ -83,6 +83,30 @@ MIN_SAME_TYPE_STENCIL_EDGES = 5
 STENCIL_LENGTH_RATIO_BOUNDS = (0.2, 2.0)
 
 
+class _SparseRows:
+    """Accumulates the (row, column, value) triplets of the matrix rows that replace conservation rows."""
+
+    def __init__(self):
+        self._rows = []
+        self._cols = []
+        self._data = []
+
+    def add(self, row, col, value):
+        self._rows.append(row)
+        self._cols.append(col)
+        self._data.append(value)
+
+    def arrays(self):
+        """Return the accumulated triplets as (rows, columns, values) numpy arrays."""
+        return np.array(self._rows, dtype=int), np.array(self._cols, dtype=int), np.array(self._data)
+
+
+def _boundaries_of_type(flownetwork, boundary_type):
+    """Return the vertex ids and the values of the boundary nodes that carry the given boundary type."""
+    selected = flownetwork.boundary_type == boundary_type
+    return flownetwork.boundary_vs[selected], flownetwork.boundary_val[selected]
+
+
 class _GraphContext:
     """
     Read-only view of the network topology, built once per
@@ -215,19 +239,19 @@ class BuildSystemSparseCsc(BuildSystem):
             raise ValueError(
                 f"Weight type '{weight_type}' not recognized!")
 
-    def _weighted_average_row(self, flownetwork, vid, val, max_hops, ctx,
-                              new_rows, new_cols, new_data, rhs, strict):
+    def _weighted_average_row(self, flownetwork, vid, val, max_hops, ctx, constraint_rows, rhs, strict):
         """
-        Append the matrix row enforcing  P[vid] = sum_n (w_n / W) * P[n] + val,
+        Add the matrix row enforcing  P[vid] = sum_n (w_n / W) * P[n] + val,
         i.e. vid is the weighted average of the subset nodes within max_hops.
 
         Used both by the type 3 BC and as fallback for type 5 when no gradient
         stencil can be built.
 
+        :param constraint_rows: _SparseRows collecting the rows that replace conservation rows
         :param strict: if True, raise when no neighbour is found or when the
                        weights sum to zero; if False, return False and leave
                        the row untouched (legacy type 5 fallback behaviour).
-        :return: True if a row was appended, False otherwise.
+        :return: True if a row was added, False otherwise.
         """
         vid = int(vid)
 
@@ -256,14 +280,9 @@ class BuildSystemSparseCsc(BuildSystem):
                 )
             return False
 
-        new_rows.append(vid)
-        new_cols.append(vid)
-        new_data.append(1.0)
-
+        constraint_rows.add(vid, vid, 1.0)
         for neighbor, w in zip(neighbors, weights):
-            new_rows.append(vid)
-            new_cols.append(int(neighbor))
-            new_data.append(-w / W)
+            constraint_rows.add(vid, int(neighbor), -w / W)
 
         rhs[vid] = val
         return True
@@ -586,6 +605,126 @@ class BuildSystemSparseCsc(BuildSystem):
             )
 
 
+    @staticmethod
+    def _validate_boundary_data(flownetwork):
+        """Raise ValueError if boundary_type holds an unknown code or a node carries more than one boundary."""
+        boundary_types = flownetwork.boundary_type
+        boundary_vertices = flownetwork.boundary_vs
+
+        unknown = set(np.unique(boundary_types).tolist()) - {int(t) for t in BoundaryType}
+        if unknown:
+            raise ValueError(f"Unknown boundary_type(s) {sorted(unknown)} found.")
+
+        _, counts = np.unique(boundary_vertices, return_counts=True)
+        if np.any(counts > 1):
+            dup_nodes = np.unique(boundary_vertices)[counts > 1]
+            raise ValueError(
+                f"Duplicate boundary node(s) found in boundary_vs: "
+                f"{dup_nodes.tolist()}. Each node must have exactly one boundary_type."
+            )
+
+    @staticmethod
+    def _validate_edge_data(flownetwork):
+        """Raise ValueError if an edge has a non-positive length or a non-finite transmissibility."""
+        if np.any(flownetwork.length <= 0):
+            bad_edges = np.flatnonzero(flownetwork.length <= 0)
+            raise ValueError(
+                f"Found edge(s) with length <= 0 at index/indices {bad_edges.tolist()}."
+            )
+
+        if not np.all(np.isfinite(flownetwork.transmiss)):
+            bad_edges = np.flatnonzero(~np.isfinite(flownetwork.transmiss))
+            raise ValueError(
+                f"Found non-finite transmissibility at edge index/indices "
+                f"{bad_edges.tolist()}."
+            )
+
+    @staticmethod
+    def _ensure_subset_nodes(flownetwork):
+        """
+        Default subset_nodes to all non-boundary nodes when a type 3 or type 5
+        boundary needs reference nodes and none were provided.
+        """
+        needs_subset = np.any(np.isin(flownetwork.boundary_type, TOPOLOGICAL_BOUNDARY_TYPES))
+        if needs_subset and flownetwork.subset_nodes is None:
+            boundary_set = set(flownetwork.boundary_vs)
+            flownetwork.subset_nodes = np.array(
+                [n for n in range(flownetwork.nr_of_vs) if n not in boundary_set]
+            )
+
+    @staticmethod
+    def _assemble_laplacian(flownetwork):
+        """
+        Return the (row, column, value) triplets of the flow-conservation matrix:
+        every edge adds +transmiss to the two diagonal entries and -transmiss to the two off-diagonal ones.
+        """
+        edge_list = flownetwork.edge_list
+        row = np.concatenate((edge_list, edge_list), axis=1).reshape(-1)
+        col = np.concatenate((np.roll(edge_list, 1, axis=1), edge_list), axis=1).reshape(-1)
+        data = np.vstack([flownetwork.transmiss] * 4).transpose()
+        data[:, :2] *= -1
+        return row, col, data.reshape(-1)
+
+    @staticmethod
+    def _add_fixed_pressure_rows(flownetwork, constraint_rows, rhs):
+        """Type 1: replace the row of each node by the unit row of P[node] = value."""
+        vertices, values = _boundaries_of_type(flownetwork, BoundaryType.FIXED_PRESSURE)
+        for vid in vertices:
+            constraint_rows.add(vid, vid, 1.0)
+        rhs[vertices] = values
+
+    @staticmethod
+    def _set_flow_rates(flownetwork, rhs):
+        """Type 2: keep the conservation row of each node and impose its net flow on the right-hand side."""
+        vertices, values = _boundaries_of_type(flownetwork, BoundaryType.FIXED_FLOW_RATE)
+        rhs[vertices] = values
+
+    def _add_weighted_average_rows(self, flownetwork, ctx, constraint_rows, rhs):
+        """Type 3: replace the row of each node by the weighted average of its reference nodes."""
+        max_hops = self._PARAMETERS.get("max_hops", DEFAULT_MAX_HOPS)
+        vertices, values = _boundaries_of_type(flownetwork, BoundaryType.WEIGHTED_AVERAGE)
+        for vid, val in zip(vertices, values):
+            self._weighted_average_row(flownetwork, vid, val, max_hops, ctx, constraint_rows, rhs, strict=True)
+
+    def _add_gradient_rows(self, flownetwork, ctx, constraint_rows, rhs):
+        """
+        Type 5: replace the row of each node by its extrapolated gradient constraint, or by the weighted
+        average of its reference nodes when no gradient stencil can be built.
+        """
+        vertices, values = _boundaries_of_type(flownetwork, BoundaryType.GRADIENT_EXTRAPOLATION)
+        if len(vertices) == 0:
+            return
+
+        self._validate_vessel_types(flownetwork)
+        pressure_potential = self._compute_pressure_potential(flownetwork, ctx)
+        max_hops = self._PARAMETERS.get("max_hops", DEFAULT_MAX_HOPS)
+
+        for vid, val in zip(vertices, values):
+            vid = int(vid)
+            coeffs = self._compute_hierarchical_gradient_coeffs(flownetwork, vid, max_hops, pressure_potential, ctx)
+            if coeffs is None:
+                self._add_weighted_average_fallback(flownetwork, vid, val, max_hops, ctx, constraint_rows, rhs)
+                continue
+
+            for node_id, coeff in coeffs.items():
+                if coeff != 0.0:
+                    constraint_rows.add(vid, int(node_id), coeff)
+            rhs[vid] = val
+
+    def _add_weighted_average_fallback(self, flownetwork, vid, val, max_hops, ctx, constraint_rows, rhs):
+        """Replace a type 5 row by the type 3 weighted average, raising if even that cannot be built."""
+        appended = self._weighted_average_row(
+            flownetwork, vid, val, max_hops, ctx, constraint_rows, rhs, strict=False
+        )
+        if not appended:
+            raise ValueError(
+                f"Node {vid} (type 5): neither a gradient stencil "
+                f"nor a weighted-average fallback could be built "
+                f"(no subset node within {max_hops} hops, or all "
+                f"weights are zero). Its matrix row would be "
+                f"empty, making the system singular."
+            )
+
     def build_linear_system(self, flownetwork):
         """
         Build a linear system of equations Ax = b for the pressure.
@@ -596,167 +735,27 @@ class BuildSystemSparseCsc(BuildSystem):
             Type 3: Weighted average of nearby pressures + epsilon
             Type 5: Path gradient extrapolation + epsilon
         """
-
-        nr_of_vs = flownetwork.nr_of_vs
-        transmiss = flownetwork.transmiss
-        edge_list = flownetwork.edge_list
         ctx = _GraphContext(flownetwork)
+        self._validate_boundary_data(flownetwork)
+        self._validate_edge_data(flownetwork)
+        self._ensure_subset_nodes(flownetwork)
 
-        # =================================================
-        # PHASE 1: Laplacian matrix
-        # =================================================
-        row = np.concatenate((edge_list, edge_list), axis=1).reshape(-1)
-        col = np.concatenate((np.roll(edge_list, 1, axis=1), edge_list), axis=1).reshape(-1)
-        data = np.vstack([transmiss] * 4).transpose()
-        data[:, :2] *= -1
-        data = data.reshape(-1)
+        row, col, data = self._assemble_laplacian(flownetwork)
+        rhs = np.zeros(flownetwork.nr_of_vs)
 
-        rhs = np.zeros(nr_of_vs)
+        # Every boundary node but the fixed-flow ones has its conservation row replaced by a constraint.
+        replaced_vertices = flownetwork.boundary_vs[flownetwork.boundary_type != BoundaryType.FIXED_FLOW_RATE]
+        data[np.isin(row, replaced_vertices)] = 0.0
 
-        boundary_vertices = flownetwork.boundary_vs
-        boundary_values = flownetwork.boundary_val
-        boundary_types = flownetwork.boundary_type
+        constraint_rows = _SparseRows()
+        self._add_fixed_pressure_rows(flownetwork, constraint_rows, rhs)
+        self._set_flow_rates(flownetwork, rhs)
+        self._add_weighted_average_rows(flownetwork, ctx, constraint_rows, rhs)
+        self._add_gradient_rows(flownetwork, ctx, constraint_rows, rhs)
 
-        known_types = {int(t) for t in BoundaryType}
-        unknown = set(np.unique(boundary_types).tolist()) - known_types
-        if unknown:
-            raise ValueError(f"Unknown boundary_type(s) {sorted(unknown)} found.")
-
-        needs_subset = np.any(np.isin(boundary_types, TOPOLOGICAL_BOUNDARY_TYPES))
-        if needs_subset and flownetwork.subset_nodes is None:
-            all_nodes = np.arange(flownetwork.nr_of_vs)
-            boundary_set = set(flownetwork.boundary_vs)
-            flownetwork.subset_nodes = np.array(
-                [n for n in all_nodes if n not in boundary_set]
-            )
-
-        _, counts = np.unique(boundary_vertices, return_counts=True)
-        if np.any(counts > 1):
-            dup_nodes = np.unique(boundary_vertices)[counts > 1]
-            raise ValueError(
-                f"Duplicate boundary node(s) found in boundary_vs: "
-                f"{dup_nodes.tolist()}. Each node must have exactly one boundary_type."
-            )
-
-        if np.any(flownetwork.length <= 0):
-            bad_edges = np.flatnonzero(flownetwork.length <= 0)
-            raise ValueError(
-                f"Found edge(s) with length <= 0 at index/indices {bad_edges.tolist()}."
-            )
-
-        if not np.all(np.isfinite(transmiss)):
-            bad_edges = np.flatnonzero(~np.isfinite(transmiss))
-            raise ValueError(
-                f"Found non-finite transmissibility at edge index/indices "
-                f"{bad_edges.tolist()}."
-            )
-
-        needs_subset = np.any(np.isin(boundary_types, TOPOLOGICAL_BOUNDARY_TYPES))
-        if needs_subset and flownetwork.subset_nodes is None:
-            all_nodes = np.arange(flownetwork.nr_of_vs)
-            boundary_set = set(flownetwork.boundary_vs)
-            flownetwork.subset_nodes = np.array(
-                [n for n in all_nodes if n not in boundary_set]
-            )
-
-        # =================================================
-        # PHASE 2a: Type 1 BC - Fixed pressure
-        # =================================================
-        vs_type_1 = boundary_vertices[boundary_types == BoundaryType.FIXED_PRESSURE]
-
-        # Clear the Laplacian rows of all Dirichlet nodes in a single pass,
-        # then add the unit diagonal.
-        data[np.isin(row, vs_type_1)] = 0.0
-
-        row = np.append(row, vs_type_1)
-        col = np.append(col, vs_type_1)
-        data = np.append(data, np.ones(vs_type_1.size))
-
-        rhs[vs_type_1] = boundary_values[boundary_types == BoundaryType.FIXED_PRESSURE]
-
-        # =================================================
-        # PHASE 2b: Type 2 BC - Fixed flow rate
-        # =================================================
-        is_type_2 = boundary_types == BoundaryType.FIXED_FLOW_RATE
-        rhs[boundary_vertices[is_type_2]] = boundary_values[is_type_2]
-
-        new_rows = []
-        new_cols = []
-        new_data = []
-
-        max_hops = self._PARAMETERS.get("max_hops", DEFAULT_MAX_HOPS)
-
-        # =================================================
-        # PHASE 2c: Type 3 BC - Weighted average
-        # =================================================
-        # Clear the Laplacian rows before appending the averaging rows.
-        data[np.isin(row, boundary_vertices[boundary_types == BoundaryType.WEIGHTED_AVERAGE])] = 0.0
-
-        for vid, val, btype in zip(boundary_vertices, boundary_values, boundary_types):
-            if btype != BoundaryType.WEIGHTED_AVERAGE:
-                continue
-
-            self._weighted_average_row(
-                flownetwork, vid, val, max_hops, ctx,
-                new_rows, new_cols, new_data, rhs, strict=True
-            )
-
-
-        # =================================================
-        # PHASE 2e: Type 5 BC - Edge gradient (substitution)
-        #   Uses subset_nodes (like Type 3) + vessel type
-        # =================================================
-        if np.any(boundary_types == BoundaryType.GRADIENT_EXTRAPOLATION):
-            data[np.isin(row, boundary_vertices[boundary_types == BoundaryType.GRADIENT_EXTRAPOLATION])] = 0.0
-
-            self._validate_vessel_types(flownetwork)
-            pressure_potential = self._compute_pressure_potential(flownetwork, ctx)
-            for vid, val, btype in zip(
-                    boundary_vertices, boundary_values, boundary_types
-            ):
-                if btype != BoundaryType.GRADIENT_EXTRAPOLATION:
-                    continue
-
-                vid = int(vid)
-
-                coeffs = self._compute_hierarchical_gradient_coeffs(
-                    flownetwork, vid, max_hops, pressure_potential, ctx
-                )
-
-                if coeffs is None:
-                    appended = self._weighted_average_row(
-                        flownetwork, vid, val, max_hops, ctx,
-                        new_rows, new_cols, new_data, rhs, strict=False
-                    )
-                    if not appended:
-                        raise ValueError(
-                            f"Node {vid} (type 5): neither a gradient stencil "
-                            f"nor a weighted-average fallback could be built "
-                            f"(no subset node within {max_hops} hops, or all "
-                            f"weights are zero). Its matrix row would be "
-                            f"empty, making the system singular."
-                        )
-                    continue
-
-                for node_id, coeff in coeffs.items():
-                    if coeff != 0.0:
-                        new_rows.append(vid)
-                        new_cols.append(int(node_id))
-                        new_data.append(coeff)
-
-                rhs[vid] = val
-
-        row = np.append(row, np.array(new_rows, dtype=int))
-        col = np.append(col, np.array(new_cols, dtype=int))
-        data = np.append(data, np.array(new_data))
-
-
-        # =================================================
-        # PHASE 3: Assemble sparse matrix
-        # =================================================
-        flownetwork.system_matrix = csc_matrix((data, (row, col)), shape=(nr_of_vs, nr_of_vs))
+        constraint_row, constraint_col, constraint_data = constraint_rows.arrays()
+        flownetwork.system_matrix = csc_matrix(
+            (np.append(data, constraint_data), (np.append(row, constraint_row), np.append(col, constraint_col))),
+            shape=(flownetwork.nr_of_vs, flownetwork.nr_of_vs),
+        )
         flownetwork.rhs = rhs
-
-
-
-

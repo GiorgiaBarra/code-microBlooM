@@ -1,0 +1,74 @@
+import numpy as np
+import pytest
+
+from source.bloodflowmodel.build_system import BoundaryType, _SparseRows
+from tests.network_factory import build_system, make_network
+
+CHAIN = [(0, 1), (1, 2), (2, 3), (3, 4)]
+FIXED_PRESSURE = BoundaryType.FIXED_PRESSURE
+FIXED_FLOW_RATE = BoundaryType.FIXED_FLOW_RATE
+WEIGHTED_AVERAGE = BoundaryType.WEIGHTED_AVERAGE
+
+
+def test_sparse_rows_returns_the_triplets_in_insertion_order():
+    rows = _SparseRows()
+    rows.add(3, 3, 1.0)
+    rows.add(3, 1, -0.5)
+    row, col, data = rows.arrays()
+    assert row.tolist() == [3, 3]
+    assert col.tolist() == [3, 1]
+    assert data.tolist() == [1.0, -0.5]
+
+
+def test_empty_sparse_rows_give_empty_arrays():
+    row, col, data = _SparseRows().arrays()
+    assert row.size == col.size == data.size == 0
+
+
+def test_conservation_rows_of_interior_nodes_are_the_laplacian_rows():
+    network = make_network(CHAIN, [(0, FIXED_PRESSURE, 3.0), (4, FIXED_PRESSURE, 1.0)])
+    matrix, rhs = build_system(network)
+    assert matrix[1].tolist() == [-1.0, 2.0, -1.0, 0.0, 0.0]
+    assert matrix[3].tolist() == [0.0, 0.0, -1.0, 2.0, -1.0]
+    assert rhs.tolist() == [3.0, 0.0, 0.0, 0.0, 1.0]
+
+
+def test_transmissibility_scales_the_conservation_rows():
+    network = make_network(CHAIN, [(0, FIXED_PRESSURE, 3.0), (4, FIXED_PRESSURE, 1.0)], transmiss=[2, 4, 4, 2])
+    matrix, _ = build_system(network)
+    assert matrix[1].tolist() == [-2.0, 6.0, -4.0, 0.0, 0.0]
+
+
+def test_each_boundary_type_builds_its_own_row():
+    network = make_network(CHAIN, [(0, FIXED_FLOW_RATE, 2.0), (2, WEIGHTED_AVERAGE, 0.5), (4, FIXED_PRESSURE, 1.0)])
+    matrix, rhs = build_system(network)
+    assert matrix[0].tolist() == [1.0, -1.0, 0.0, 0.0, 0.0]
+    assert matrix[2].tolist() == [0.0, -0.5, 1.0, -0.5, 0.0]
+    assert matrix[4].tolist() == [0.0, 0.0, 0.0, 0.0, 1.0]
+    assert rhs.tolist() == [2.0, 0.0, 0.5, 0.0, 1.0]
+
+
+def test_provided_reference_nodes_are_not_overwritten():
+    network = make_network(CHAIN, [(0, WEIGHTED_AVERAGE, 0.0), (4, FIXED_PRESSURE, 1.0)])
+    network.subset_nodes = np.array([2, 3])
+    matrix, _ = build_system(network)
+    assert matrix[0].tolist() == [1.0, 0.0, -0.5, -0.5, 0.0]
+    assert network.subset_nodes.tolist() == [2, 3]
+
+
+def test_weighted_average_without_reference_nodes_is_rejected():
+    network = make_network([(0, 1)], [(0, WEIGHTED_AVERAGE, 0.0), (1, FIXED_PRESSURE, 1.0)])
+    with pytest.raises(ValueError, match="no subset nodes found"):
+        build_system(network)
+
+
+def test_inverse_distance_weights_favour_close_reference_nodes():
+    network = make_network(CHAIN, [(0, WEIGHTED_AVERAGE, 0.0), (4, FIXED_PRESSURE, 1.0)])
+    matrix, _ = build_system(network, weight_type="inverse_distance")
+    assert matrix[0] == pytest.approx([1.0, -6 / 11, -3 / 11, -2 / 11, 0.0])
+
+
+def test_unknown_weight_type_is_rejected():
+    network = make_network(CHAIN, [(0, WEIGHTED_AVERAGE, 0.0), (4, FIXED_PRESSURE, 1.0)])
+    with pytest.raises(ValueError, match="not recognized"):
+        build_system(network, weight_type="bogus")
