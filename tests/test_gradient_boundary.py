@@ -10,19 +10,19 @@ ARTERY, CAPILLARY, VEIN = VesselType.ARTERY, VesselType.CAPILLARY, VesselType.VE
 CHAIN6 = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6)]
 
 
-def test_arterial_gradient_row_extrapolates_the_mean_pressure_drop_beyond_the_anchor():
-    # P0 = P1 - mean of the drops P2-P3 and P3-P4, both oriented downstream, away from the artery end.
+def test_arterial_gradient_row_extrapolates_the_mean_pressure_drop_from_the_anchor_on():
+    # P0 = P1 - mean of the drops P1-P2, P2-P3 and P3-P4, all oriented downstream, away from the artery end.
     network = make_network(CHAIN6, [(0, GRADIENT, 0.0), (6, FIXED_PRESSURE, 0.0)],
                            vessel_type=[ARTERY] * 6 + [VEIN])
     matrix, _ = build_system(network, max_hops=4)
-    assert matrix[0].tolist() == [1.0, -1.0, 0.5, 0.0, -0.5, 0.0, 0.0]
+    assert matrix[0] == pytest.approx([1.0, -2 / 3, 0.0, 0.0, -1 / 3, 0.0, 0.0])
 
 
 def test_venous_gradient_row_has_the_opposite_sign():
     network = make_network(CHAIN6, [(0, FIXED_PRESSURE, 0.0), (6, GRADIENT, 0.0)],
                            vessel_type=[ARTERY, ARTERY] + [VEIN] * 5)
     matrix, _ = build_system(network, max_hops=4)
-    assert matrix[6].tolist() == [0.0, 0.0, -0.5, 0.0, 0.5, -1.0, 1.0]
+    assert matrix[6] == pytest.approx([0.0, 0.0, -1 / 3, 0.0, 0.0, -2 / 3, 1.0])
 
 
 def test_gradient_row_keeps_epsilon_on_the_right_hand_side():

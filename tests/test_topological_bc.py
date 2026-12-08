@@ -65,7 +65,7 @@ def test_gradient_rows_are_written_through_the_row_interface():
     recorder, rhs = RowRecorder(), np.zeros(7)
     TopologicalBoundaryBuilder(max_hops=4).add_gradient_rows(
         network, [0], [3.0], GraphContext(network), recorder, rhs)
-    assert recorder.rows == {0: {0: 1.0, 1: -1.0, 2: 0.5, 4: -0.5}}
+    assert recorder.rows == {0: {0: 1.0, 1: pytest.approx(-2 / 3), 4: pytest.approx(-1 / 3)}}
     assert rhs[0] == 3.0
 
 

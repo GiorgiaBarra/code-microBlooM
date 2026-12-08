@@ -208,14 +208,11 @@ class TopologicalBoundaryBuilder:
 
     @staticmethod
     def _stencil_edge_indices(flownetwork, anchor, stencil_nodes):
-        """
-        Indices of the edges joining two stencil nodes, leaving out the boundary edge itself and
-        the edges touching the anchor.
-        """
+        """Indices of the edges joining two stencil nodes, leaving out the boundary edge itself."""
         indices = []
         for i, (u, v) in enumerate(flownetwork.edge_list):
             u, v = int(u), int(v)
-            if i == anchor.edge_index or anchor.node in (u, v):
+            if i == anchor.edge_index:
                 continue
             if u not in stencil_nodes or v not in stencil_nodes:
                 continue
