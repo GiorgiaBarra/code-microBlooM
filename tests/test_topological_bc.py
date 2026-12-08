@@ -30,10 +30,9 @@ def test_weights_follow_the_configured_kernel():
     assert gaussian._compute_weight_by_dist(2.0) == pytest.approx(np.exp(-0.5))
 
 
-def test_unknown_weight_type_is_only_rejected_when_a_weight_is_computed():
-    builder = TopologicalBoundaryBuilder(weight_type="bogus")
+def test_unknown_weight_type_is_rejected_when_the_builder_is_created():
     with pytest.raises(ValueError, match="not recognized"):
-        builder._compute_weight_by_dist(1.0)
+        TopologicalBoundaryBuilder(weight_type="bogus")
 
 
 def test_missing_weight_type_in_the_parameters_means_uniform():

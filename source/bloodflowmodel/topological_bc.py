@@ -13,6 +13,9 @@ from source.bloodflowmodel.network_graph import (
 # Default BFS radius, in edges, used to collect the reference nodes of type 3 and type 5 boundaries.
 DEFAULT_MAX_HOPS = 5
 
+# Distance kernels that weight the reference nodes of a boundary node.
+WEIGHT_TYPES = ("uniform", "inverse_distance", "gaussian_euclidean")
+
 # Number of edges of the boundary's own vessel type below which the type 5 stencil also accepts other vessel types.
 MIN_SAME_TYPE_STENCIL_EDGES = 5
 
@@ -38,10 +41,12 @@ class TopologicalBoundaryBuilder:
     def __init__(self, max_hops=DEFAULT_MAX_HOPS, weight_type="uniform", gaussian_sigma=1.0):
         """
         :param max_hops: BFS radius, in edges, used to collect the reference nodes of a boundary node
-        :param weight_type: distance kernel of the reference nodes: "uniform", "inverse_distance" or
-                            "gaussian_euclidean"; it is only checked when a weight is computed
+        :param weight_type: distance kernel of the reference nodes, one of WEIGHT_TYPES
         :param gaussian_sigma: sigma of the "gaussian_euclidean" kernel
+        :raises ValueError: if weight_type is not one of WEIGHT_TYPES
         """
+        if weight_type not in WEIGHT_TYPES:
+            raise ValueError(f"Weight type '{weight_type}' not recognized! Choose one of {list(WEIGHT_TYPES)}.")
         self._max_hops = max_hops
         self._weight_type = weight_type
         self._gaussian_sigma = gaussian_sigma
@@ -97,23 +102,16 @@ class TopologicalBoundaryBuilder:
 
     def _compute_weight_by_dist(self, path_length):
         """Weight of a reference node at the given path length from the boundary node, by the configured kernel."""
-        weight_type = self._weight_type
-
-        if weight_type == "uniform":
+        if self._weight_type == "uniform":
             return 1.0
 
-        elif weight_type == "inverse_distance":
+        if self._weight_type == "inverse_distance":
             if path_length <= 0:
                 return 1.0
             return 1.0 / path_length
 
-        elif weight_type == "gaussian_euclidean":
-            sigma = self._gaussian_sigma
-            return np.exp(-path_length ** 2 / (2 * sigma ** 2))
-
-        else:
-            raise ValueError(
-                f"Weight type '{weight_type}' not recognized!")
+        # "gaussian_euclidean", the only kernel left once the weight type has been validated
+        return np.exp(-path_length ** 2 / (2 * self._gaussian_sigma ** 2))
 
     def _weighted_average_row(self, flownetwork, vid, val, ctx, constraint_rows, rhs, strict):
         """

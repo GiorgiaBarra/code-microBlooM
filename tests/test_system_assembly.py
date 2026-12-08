@@ -1,7 +1,9 @@
+from types import MappingProxyType
+
 import numpy as np
 import pytest
 
-from source.bloodflowmodel.build_system import BoundaryType, _SparseRows
+from source.bloodflowmodel.build_system import BoundaryType, BuildSystemSparseCsc, _SparseRows
 from tests.network_factory import build_system, make_network
 
 CHAIN = [(0, 1), (1, 2), (2, 3), (3, 4)]
@@ -72,3 +74,8 @@ def test_unknown_weight_type_is_rejected():
     network = make_network(CHAIN, [(0, WEIGHTED_AVERAGE, 0.0), (4, FIXED_PRESSURE, 1.0)])
     with pytest.raises(ValueError, match="not recognized"):
         build_system(network, weight_type="bogus")
+
+
+def test_unknown_weight_type_is_rejected_when_the_build_system_is_created():
+    with pytest.raises(ValueError, match="not recognized"):
+        BuildSystemSparseCsc(MappingProxyType({"weight_type": "bogus"}))
