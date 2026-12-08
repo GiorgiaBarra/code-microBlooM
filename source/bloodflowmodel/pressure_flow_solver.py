@@ -49,7 +49,6 @@ class PressureFlowSolver(ABC):
         edge_list = flownetwork.edge_list
         transmiss = flownetwork.transmiss
         pressure = flownetwork.pressure
-        nr_of_es = flownetwork.nr_of_es
 
         # Compute the flow rates based on the transmissibility and pressure.
         pressure_0 = pressure[edge_list[:, 0]]
