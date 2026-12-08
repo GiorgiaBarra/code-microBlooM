@@ -4,6 +4,14 @@ import numpy as np
 import igraph
 import pandas as pd
 
+from source.bloodflowmodel.build_system import BoundaryType
+
+# Codes that mark a vertex of an igraph file as a boundary node; any other value means "not a boundary".
+BOUNDARY_CODES = frozenset(int(boundary_type) for boundary_type in BoundaryType)
+
+# Name of the optional vertex attribute that holds the vessel type (2: capillary, 3: artery, 4: vein).
+VESSEL_TYPE_ATTRIBUTE = "vessel_type"
+
 
 class ReadNetwork(ABC):
     """
@@ -147,8 +155,9 @@ class ReadNetworkCsv(ReadNetwork):
         Import a network from the three csv text files containing vertex, edge and boundary data.
 
         Vertex (vx) data: At least three columns are required to describe the x, y and z coordinates of all vertices. A
-        header for each column has to be provided. Example file structure (order of columns does not matter; additional
-        columns are ignored):
+        header for each column has to be provided. An optional column "vessel_type" (2: capillary, 3: artery, 4: vein)
+        is needed by the type 5 boundary condition. Example file structure (order of columns does not matter;
+        additional columns are ignored):
 
         x_coord,y_coord,z_coord
         x_coord_of_vx_0,y_coord_of_vx_0,z_coord_of_vx_0
@@ -167,7 +176,8 @@ class ReadNetworkCsv(ReadNetwork):
                     :          ,            :          ,            :     ,         :
 
         Boundary data: At least three columns are required to prescribe the vertex indices of boundary conditions,
-        the boundary type (1: pressure, 2: flow rate) and the boundary values (can be pressure or flow rate).
+        the boundary type (1: pressure, 2: flow rate, 3: weighted average of nearby pressures, 5: gradient
+        extrapolation) and the boundary values (pressure, flow rate or the epsilon of types 3 and 5).
         Example file structure (order of columns does not matter; additional columns are ignored):
 
         vx_id_of_boundary,boundary_type,boundary_value
@@ -232,6 +242,9 @@ class ReadNetworkIgraph(ReadNetwork):
                                 :
                      [xnv, ynv, znv]]
 
+        An optional vertex attribute "vessel_type" (2: capillary, 3: artery, 4: vein) is needed by the type 5
+        boundary condition.
+
         Edge data: At least two attribute are required to describe the diameters and lengths of all edges.
 
             two (1 x ne) arrays, where ne is number of edges:
@@ -239,7 +252,8 @@ class ReadNetworkIgraph(ReadNetwork):
                     length: [l0, l1, ..., lne ]
 
         Boundary data: At least two vertex attributes are required to prescribe the boundary type
-        (1: pressure, 2: flow rate, None: otherwise) and the boundary values (can be pressure or flow rate,
+        (1: pressure, 2: flow rate, 3: weighted average of nearby pressures, 5: gradient extrapolation,
+        None: otherwise) and the boundary values (pressure, flow rate or the epsilon of types 3 and 5,
         None: otherwise).
 
             two (1 x nv) arrays, where nv is number of vertices:
@@ -271,13 +285,16 @@ class ReadNetworkIgraph(ReadNetwork):
         flownetwork.nr_of_vs = graph.vcount()
         flownetwork.nr_of_es = graph.ecount()
 
+        if VESSEL_TYPE_ATTRIBUTE in graph.vs.attributes():
+            flownetwork.vessel_type = np.array(graph.vs[VESSEL_TYPE_ATTRIBUTE])
+
         # Boundaries
         boundary_types = np.array(graph.vs[self._PARAMETERS["ig_boundary_type"]])
-        flownetwork.boundary_type = boundary_types[np.logical_or(boundary_types == 1, boundary_types == 2)]
         boundary_values = np.array(graph.vs[self._PARAMETERS["ig_boundary_value"]])
-        flownetwork.boundary_val = boundary_values[np.logical_or(boundary_types == 1, boundary_types == 2)]
-        flownetwork.boundary_vs = np.arange(flownetwork.nr_of_vs)[
-            np.logical_or(boundary_types == 1, boundary_types == 2)]
+        is_boundary = np.array([boundary_type in BOUNDARY_CODES for boundary_type in boundary_types], dtype=bool)
+        flownetwork.boundary_type = boundary_types[is_boundary].astype(int)
+        flownetwork.boundary_val = boundary_values[is_boundary].astype(float)
+        flownetwork.boundary_vs = np.arange(flownetwork.nr_of_vs)[is_boundary]
 
 
 class ReadNetworkPkl(ReadNetwork):
