@@ -78,10 +78,8 @@ PARAMETERS = MappingProxyType(
         "write_override_initial_graph": False,
         # Note: the extension of the output file is automatically added later in the function
         "max_hops": 3,  # how many hops to explore
-        "weight_type": "uniform",  # weight computation method
-        "gaussian_sigma": 2.0,  # only needed if weight_type
-        #        is "gaussian_hop" or
-        #        "gaussian_euclidean"
+        "weight_type": "uniform",  # weight computation method: "uniform", "inverse_distance" or "gaussian_euclidean"
+        "gaussian_sigma": 2.0,  # only needed if weight_type is "gaussian_euclidean"
 
     }
 )

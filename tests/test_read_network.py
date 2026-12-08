@@ -27,14 +27,14 @@ IGRAPH_PARAMETERS = {
 }
 
 
-def read_csv_network(tmp_path, vessel_type_column):
+def read_csv_network(tmp_path, vessel_type_column, boundary_rows=("0,1,4", "2,3,0", "4,5,0")):
     """Write a five-node chain to csv files and read it back."""
     vertex_lines = ["x,y,z" + (",vessel_type" if vessel_type_column else "")]
     for node, vessel_type in enumerate(VESSEL_TYPES):
         vertex_lines.append(f"{node},0,0" + (f",{vessel_type}" if vessel_type_column else ""))
     (tmp_path / "vertices.csv").write_text("\n".join(vertex_lines))
     (tmp_path / "edges.csv").write_text("n1,n2,D,L\n" + "\n".join(f"{u},{v},1,1" for u, v in CHAIN))
-    (tmp_path / "boundaries.csv").write_text("nodeId,boundaryType,boundaryValue\n0,1,4\n2,3,0\n4,5,0")
+    (tmp_path / "boundaries.csv").write_text("nodeId,boundaryType,boundaryValue\n" + "\n".join(boundary_rows))
     parameters = dict(CSV_PARAMETERS, csv_path_vertex_data=str(tmp_path / "vertices.csv"),
                       csv_path_edge_data=str(tmp_path / "edges.csv"),
                       csv_path_boundary_data=str(tmp_path / "boundaries.csv"))
@@ -66,6 +66,12 @@ def test_csv_reader_delivers_the_topological_boundary_types_and_the_vessel_types
     assert network.boundary_vs.tolist() == [0, 2, 4]
     assert network.boundary_type.tolist() == [FIXED_PRESSURE, WEIGHTED_AVERAGE, GRADIENT]
     assert network.vessel_type.tolist() == VESSEL_TYPES
+
+
+def test_csv_reader_keeps_the_boundary_nodes_in_file_order(tmp_path):
+    network = read_csv_network(tmp_path, vessel_type_column=False, boundary_rows=("4,5,0", "0,1,4"))
+    assert network.boundary_vs.tolist() == [4, 0]
+    assert network.boundary_type.tolist() == [GRADIENT, FIXED_PRESSURE]
 
 
 def test_csv_reader_leaves_the_vessel_type_unset_without_its_column(tmp_path):
