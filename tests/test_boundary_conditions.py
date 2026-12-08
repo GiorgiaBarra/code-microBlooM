@@ -21,6 +21,13 @@ def test_unknown_boundary_type_is_rejected():
         build_system(network)
 
 
+@pytest.mark.parametrize("value", [np.nan, np.inf])
+def test_missing_or_infinite_boundary_value_is_rejected(value):
+    network = make_network(CHAIN, [(0, FIXED_PRESSURE, value), (4, FIXED_PRESSURE, 0.0)])
+    with pytest.raises(ValueError, match=r"non-finite boundary value at node\(s\) \[0\]"):
+        build_system(network)
+
+
 def test_duplicate_boundary_node_is_rejected():
     network = make_network(CHAIN, [(0, FIXED_PRESSURE, 1.0), (0, FIXED_FLOW_RATE, 1.0), (4, FIXED_PRESSURE, 0.0)])
     with pytest.raises(ValueError, match="Duplicate boundary node"):
