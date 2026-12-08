@@ -118,13 +118,20 @@ class BuildSystemSparseCsc(BuildSystem):
 
     @staticmethod
     def _validate_boundary_data(flownetwork):
-        """Raise ValueError if boundary_type holds an unknown code or a node carries more than one boundary."""
+        """
+        Raise ValueError if boundary_type holds an unknown code, a boundary value is missing or infinite,
+        or a node carries more than one boundary.
+        """
         boundary_types = flownetwork.boundary_type
         boundary_vertices = flownetwork.boundary_vs
 
         unknown = set(np.unique(boundary_types).tolist()) - {int(t) for t in BoundaryType}
         if unknown:
             raise ValueError(f"Unknown boundary_type(s) {sorted(unknown)} found.")
+
+        finite = np.isfinite(np.asarray(flownetwork.boundary_val, dtype=float))
+        if not np.all(finite):
+            raise ValueError(f"Missing or non-finite boundary value at node(s) {boundary_vertices[~finite].tolist()}.")
 
         _, counts = np.unique(boundary_vertices, return_counts=True)
         if np.any(counts > 1):
