@@ -25,6 +25,23 @@ def test_venous_gradient_row_has_the_opposite_sign():
     assert matrix[6] == pytest.approx([0.0, 0.0, -1 / 3, 0.0, 0.0, -2 / 3, 1.0])
 
 
+def gradient_network():
+    return make_network(CHAIN6, [(0, GRADIENT, 0.0), (6, FIXED_PRESSURE, 0.0)], vessel_type=[ARTERY] * 6 + [VEIN])
+
+
+def test_gradient_stencil_is_widened_until_it_has_the_minimum_edges():
+    narrow, _ = build_system(gradient_network(), max_hops=2)
+    widened, _ = build_system(gradient_network(), max_hops=2, min_stencil_edges=3, max_hops_limit=4)
+    assert narrow[0] == pytest.approx([1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0])
+    assert widened[0] == pytest.approx([1.0, -2 / 3, 0.0, 0.0, -1 / 3, 0.0, 0.0])
+
+
+def test_gradient_below_the_minimum_edges_at_the_limit_uses_what_it_has_and_warns():
+    with pytest.warns(UserWarning, match=r"within 4 hops: node 0: 3 stencil edges \(minimum 10\)"):
+        matrix, _ = build_system(gradient_network(), max_hops=2, min_stencil_edges=10, max_hops_limit=4)
+    assert matrix[0] == pytest.approx([1.0, -2 / 3, 0.0, 0.0, -1 / 3, 0.0, 0.0])
+
+
 def test_gradient_row_keeps_epsilon_on_the_right_hand_side():
     network = make_network(CHAIN6, [(0, GRADIENT, 12.5), (6, FIXED_PRESSURE, 0.0)],
                            vessel_type=[ARTERY] * 6 + [VEIN])

@@ -2,6 +2,7 @@
 Boundary conditions whose pressure is not known but estimated from the nearby network:
 type 3 (weighted average of nearby pressures) and type 5 (extrapolation of the local pressure gradient).
 """
+import warnings
 from typing import NamedTuple
 
 import numpy as np
@@ -38,24 +39,43 @@ class TopologicalBoundaryBuilder:
     exposes add(row, col, value), so this module does not depend on how the system matrix is assembled.
     """
 
-    def __init__(self, max_hops=DEFAULT_MAX_HOPS, weight_type="uniform", gaussian_sigma=1.0):
+    def __init__(self, max_hops=DEFAULT_MAX_HOPS, weight_type="uniform", gaussian_sigma=1.0,
+                 min_reference_nodes=1, min_stencil_edges=1, max_hops_limit=None):
         """
         :param max_hops: BFS radius, in edges, used to collect the reference nodes of a boundary node
         :param weight_type: distance kernel of the reference nodes, one of WEIGHT_TYPES
         :param gaussian_sigma: sigma of the "gaussian_euclidean" kernel
-        :raises ValueError: if weight_type is not one of WEIGHT_TYPES
+        :param min_reference_nodes: reference nodes a weighted average should rest on
+        :param min_stencil_edges: edges a type 5 gradient estimate should rest on
+        :param max_hops_limit: largest BFS radius the search is widened to while a minimum is not reached,
+                               max_hops if omitted (no widening)
+        :raises ValueError: if weight_type is not one of WEIGHT_TYPES, a minimum is below 1 or max_hops_limit is
+                            smaller than max_hops
         """
         if weight_type not in WEIGHT_TYPES:
             raise ValueError(f"Weight type '{weight_type}' not recognized! Choose one of {list(WEIGHT_TYPES)}.")
+        max_hops_limit = max_hops if max_hops_limit is None else max_hops_limit
+        if max_hops_limit < max_hops:
+            raise ValueError(f"max_hops_limit ({max_hops_limit}) must not be smaller than max_hops ({max_hops}).")
+        if min_reference_nodes < 1 or min_stencil_edges < 1:
+            raise ValueError("min_reference_nodes and min_stencil_edges must be at least 1.")
         self._max_hops = max_hops
+        self._max_hops_limit = max_hops_limit
         self._weight_type = weight_type
         self._gaussian_sigma = gaussian_sigma
+        self._min_reference_nodes = min_reference_nodes
+        self._min_stencil_edges = min_stencil_edges
+        self._shortfalls = []  # (node, what was short, found, minimum) of the boundary nodes of the current call
 
     @classmethod
     def from_parameters(cls, parameters):
-        """Create the builder from the global simulation parameters (max_hops, weight_type, gaussian_sigma)."""
+        """
+        Create the builder from the global simulation parameters (max_hops, weight_type, gaussian_sigma,
+        min_reference_nodes, min_stencil_edges, max_hops_limit).
+        """
         return cls(parameters.get("max_hops", DEFAULT_MAX_HOPS), parameters.get("weight_type") or "uniform",
-                   parameters.get("gaussian_sigma", 1.0))
+                   parameters.get("gaussian_sigma", 1.0), parameters.get("min_reference_nodes", 1),
+                   parameters.get("min_stencil_edges", 1), parameters.get("max_hops_limit"))
 
     def add_weighted_average_rows(self, flownetwork, vertices, values, ctx, constraint_rows, rhs):
         """
@@ -69,6 +89,7 @@ class TopologicalBoundaryBuilder:
         """
         for vid, val in zip(vertices, values):
             self._weighted_average_row(flownetwork, vid, val, ctx, constraint_rows, rhs, strict=True)
+        self._warn_about_shortfalls()
 
     def add_gradient_rows(self, flownetwork, vertices, values, ctx, constraint_rows, rhs):
         """
@@ -99,6 +120,7 @@ class TopologicalBoundaryBuilder:
                 if coeff != 0.0:
                     constraint_rows.add(vid, int(node_id), coeff)
             rhs[vid] = val
+        self._warn_about_shortfalls()
 
     def _compute_weight_by_dist(self, path_length):
         """Weight of a reference node at the given path length from the boundary node, by the configured kernel."""
@@ -116,7 +138,8 @@ class TopologicalBoundaryBuilder:
     def _weighted_average_row(self, flownetwork, vid, val, ctx, constraint_rows, rhs, strict):
         """
         Add the matrix row enforcing  P[vid] = sum_n (w_n / W) * P[n] + val,
-        i.e. vid is the weighted average of the subset nodes within max_hops.
+        i.e. vid is the weighted average of the subset nodes within max_hops, or within the wider radius
+        needed to reach min_reference_nodes, up to max_hops_limit.
 
         Used both by the type 3 BC and as fallback for type 5 when no gradient
         stencil can be built.
@@ -129,15 +152,17 @@ class TopologicalBoundaryBuilder:
         """
         vid = int(vid)
 
-        neighbors, _ = nodes_within_hops(ctx, flownetwork.subset_nodes, vid, self._max_hops)
+        neighbors = self._reference_nodes(flownetwork, vid, ctx)
 
         if len(neighbors) == 0:
             if strict:
                 raise ValueError(
                     f"Node {vid} (type 3): no subset nodes found "
-                    f"within {self._max_hops} hops!"
+                    f"within {self._max_hops_limit} hops!"
                 )
             return False
+        if len(neighbors) < self._min_reference_nodes:
+            self._shortfalls.append((vid, "reference nodes", len(neighbors), self._min_reference_nodes))
 
         dist_from_vid = ctx.distances_from(vid)
 
@@ -170,10 +195,32 @@ class TopologicalBoundaryBuilder:
             raise ValueError(
                 f"Node {vid} (type 5): neither a gradient stencil "
                 f"nor a weighted-average fallback could be built "
-                f"(no subset node within {self._max_hops} hops, or all "
+                f"(no subset node within {self._max_hops_limit} hops, or all "
                 f"weights are zero). Its matrix row would be "
                 f"empty, making the system singular."
             )
+
+    def _reference_nodes(self, flownetwork, vid, ctx):
+        """
+        Subset nodes within max_hops of vid, searched up to max_hops_limit hops while there are fewer than
+        min_reference_nodes of them.
+        """
+        for hops in range(int(self._max_hops), int(self._max_hops_limit) + 1):
+            neighbors, _ = nodes_within_hops(ctx, flownetwork.subset_nodes, vid, hops)
+            if len(neighbors) >= self._min_reference_nodes:
+                break
+        return neighbors
+
+    def _warn_about_shortfalls(self):
+        """Warn once about the boundary nodes that stayed below a minimum even at max_hops_limit, and forget them."""
+        if not self._shortfalls:
+            return
+        listed = "; ".join(f"node {vid}: {found} {what} (minimum {minimum})"
+                           for vid, what, found, minimum in self._shortfalls[:10])
+        more = "" if len(self._shortfalls) <= 10 else f"; and {len(self._shortfalls) - 10} more"
+        warnings.warn(f"{len(self._shortfalls)} boundary node(s) stayed below the minimum within "
+                      f"{self._max_hops_limit} hops: {listed}{more}.", stacklevel=3)
+        self._shortfalls = []
 
     @staticmethod
     def _find_anchor(flownetwork, vid, vessel_types, ctx):
@@ -278,12 +325,31 @@ class TopologicalBoundaryBuilder:
 
         return coeffs
 
+    def _stencil_edges_within(self, flownetwork, vid, anchor, hops, pressure_potential, vessel_types, ctx):
+        """
+        Oriented edges of the gradient stencil of vid made of the reference nodes within the given number of hops.
+        Edges of vid's own vessel type are preferred; other types are used when there are too few of them.
+        Return an empty list when there are fewer than two reference nodes or no usable edge.
+        """
+        neighbors, _ = nodes_within_hops(ctx, flownetwork.subset_nodes, vid, hops)
+        if len(neighbors) < 2:
+            return []
+        stencil_nodes = {int(n) for n in neighbors} | {anchor.node}
+
+        edge_indices = self._stencil_edge_indices(flownetwork, anchor, stencil_nodes)
+        dist_from_vid = ctx.distances_from(vid)
+        edges = self._stencil_edges(flownetwork, edge_indices, vessel_types, pressure_potential, dist_from_vid,
+                                    only_vessel_type=vessel_types[vid])
+        if len(edges) < MIN_SAME_TYPE_STENCIL_EDGES:
+            edges = self._stencil_edges(flownetwork, edge_indices, vessel_types, pressure_potential, dist_from_vid,
+                                        only_vessel_type=None)
+        return edges
+
     def _compute_hierarchical_gradient_coeffs(self, flownetwork, vid, pressure_potential, vessel_types, ctx):
         """
         Row of the type 5 constraint of vid: its pressure is the pressure of its anchor extrapolated by the
-        local pressure drop, estimated from the edges between the reference nodes within max_hops.
-
-        Edges of vid's own vessel type are preferred; other types are used when there are too few of them.
+        local pressure drop, estimated from the edges between the reference nodes within max_hops, or within the
+        wider radius needed to reach min_stencil_edges, up to max_hops_limit.
 
         :param vessel_types: integer vessel type per node, already validated
         :return: {node: coefficient}, or None when no stencil can be built
@@ -294,20 +360,14 @@ class TopologicalBoundaryBuilder:
         if anchor is None:
             return None
 
-        neighbors, _ = nodes_within_hops(ctx, flownetwork.subset_nodes, vid, self._max_hops)
-        if len(neighbors) < 2:
-            return None
-        stencil_nodes = {int(n) for n in neighbors} | {anchor.node}
-
-        edge_indices = self._stencil_edge_indices(flownetwork, anchor, stencil_nodes)
-        dist_from_vid = ctx.distances_from(vid)
-
-        edges = self._stencil_edges(flownetwork, edge_indices, vessel_types, pressure_potential, dist_from_vid,
-                                    only_vessel_type=vessel_types[vid])
-        if len(edges) < MIN_SAME_TYPE_STENCIL_EDGES:
-            edges = self._stencil_edges(flownetwork, edge_indices, vessel_types, pressure_potential, dist_from_vid,
-                                        only_vessel_type=None)
+        edges = []
+        for hops in range(int(self._max_hops), int(self._max_hops_limit) + 1):
+            edges = self._stencil_edges_within(flownetwork, vid, anchor, hops, pressure_potential, vessel_types, ctx)
+            if len(edges) >= self._min_stencil_edges:
+                break
         if len(edges) == 0:
             return None
+        if len(edges) < self._min_stencil_edges:
+            self._shortfalls.append((vid, "stencil edges", len(edges), self._min_stencil_edges))
 
         return self._gradient_coefficients(vid, anchor, edges, is_vein=vessel_types[vid] == VesselType.VEIN)
