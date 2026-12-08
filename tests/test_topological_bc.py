@@ -99,3 +99,13 @@ def test_there_is_no_anchor_without_a_neighbour_of_the_same_vessel_type():
     network = make_network([(0, 1)], ANY_BOUNDARY)
     vessel_types = np.array([ARTERY, CAPILLARY])
     assert TopologicalBoundaryBuilder._find_anchor(network, 0, vessel_types, GraphContext(network)) is None
+
+
+@pytest.mark.parametrize("parameters, message", [
+    ({"min_reference_nodes": 0}, "at least 1"),
+    ({"min_stencil_edges": 0}, "at least 1"),
+    ({"max_hops": 4, "max_hops_limit": 3}, "must not be smaller than max_hops"),
+])
+def test_invalid_minimums_or_hops_limit_are_rejected(parameters, message):
+    with pytest.raises(ValueError, match=message):
+        TopologicalBoundaryBuilder.from_parameters(parameters)

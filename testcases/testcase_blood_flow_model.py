@@ -78,6 +78,9 @@ PARAMETERS = MappingProxyType(
         "write_override_initial_graph": False,
         # Note: the extension of the output file is automatically added later in the function
         "max_hops": 3,  # how many hops to explore
+        "min_reference_nodes": 1,  # type 3: widen the search while fewer reference nodes are found
+        "min_stencil_edges": 1,  # type 5: widen the search while the gradient rests on fewer edges
+        "max_hops_limit": 3,  # largest number of hops the search is widened to (max_hops: no widening)
         "weight_type": "uniform",  # weight computation method: "uniform", "inverse_distance" or "gaussian_euclidean"
         "gaussian_sigma": 2.0,  # only needed if weight_type is "gaussian_euclidean"
 

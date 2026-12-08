@@ -102,3 +102,29 @@ def test_edges_without_transmissibility_do_not_connect_a_component_to_its_anchor
 def test_every_component_with_a_fixed_pressure_node_is_accepted():
     network = make_network(CHAIN + [(5, 6)], [(0, FIXED_PRESSURE, 1.0), (6, FIXED_PRESSURE, 0.0)])
     build_system(network)
+
+
+def test_weighted_average_is_widened_until_it_has_the_minimum_reference_nodes():
+    network = make_network(CHAIN, [(0, WEIGHTED_AVERAGE, 0.0), (4, FIXED_PRESSURE, 1.0)])
+    matrix, _ = build_system(network, max_hops=1, min_reference_nodes=3, max_hops_limit=5)
+    assert matrix[0] == pytest.approx([1.0, -1 / 3, -1 / 3, -1 / 3, 0.0])
+
+
+def test_weighted_average_below_the_minimum_at_the_limit_uses_what_it_has_and_warns():
+    network = make_network(CHAIN, [(0, WEIGHTED_AVERAGE, 0.0), (4, FIXED_PRESSURE, 1.0)])
+    with pytest.warns(UserWarning, match=r"within 2 hops: node 0: 2 reference nodes \(minimum 5\)"):
+        matrix, _ = build_system(network, max_hops=1, min_reference_nodes=5, max_hops_limit=2)
+    assert matrix[0] == pytest.approx([1.0, -0.5, -0.5, 0.0, 0.0])
+
+
+def test_all_nodes_below_a_minimum_are_reported_in_one_warning():
+    network = make_network(CHAIN, [(0, WEIGHTED_AVERAGE, 0.0), (2, FIXED_PRESSURE, 1.0), (4, WEIGHTED_AVERAGE, 0.0)])
+    with pytest.warns(UserWarning, match=r"2 boundary node\(s\)") as warning_list:
+        build_system(network, max_hops=1, min_reference_nodes=2)
+    assert len(warning_list) == 1
+
+
+def test_no_warning_is_raised_when_the_minimum_is_reached(recwarn):
+    network = make_network(CHAIN, [(0, WEIGHTED_AVERAGE, 0.0), (4, FIXED_PRESSURE, 1.0)])
+    build_system(network, max_hops=2, min_reference_nodes=2)
+    assert len(recwarn) == 0
