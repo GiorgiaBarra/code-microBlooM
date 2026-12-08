@@ -81,6 +81,10 @@ PARAMETERS = MappingProxyType(
         "min_reference_nodes": 1,  # type 3: widen the search while fewer reference nodes are found
         "min_stencil_edges": 1,  # type 5: widen the search while the gradient rests on fewer edges
         "max_hops_limit": 3,  # largest number of hops the search is widened to (max_hops: no widening)
+        "orient_by_pressure": False,  # type 5: orient the stencil edges between vessels of the same type by the
+                                      # pressures of a first solution instead of the topological potential
+        "orientation_passes": 2,  # only needed if orient_by_pressure is True: how many times the type 5 rows are
+                                  # rebuilt, each time from the pressures of the matrix before
         "weight_type": "uniform",  # weight computation method: "uniform", "inverse_distance" or "gaussian_euclidean"
         "gaussian_sigma": 2.0,  # only needed if weight_type is "gaussian_euclidean"
 

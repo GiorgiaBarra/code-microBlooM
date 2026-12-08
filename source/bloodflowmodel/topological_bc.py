@@ -23,6 +23,10 @@ MIN_SAME_TYPE_STENCIL_EDGES = 5
 # Bounds on L_b / L_e, which rescales the pressure drop of a stencil edge to the length of the boundary edge.
 STENCIL_LENGTH_RATIO_BOUNDS = (0.2, 2.0)
 
+# Two end nodes of a stencil edge count as equal when their pressures differ by less than this fraction of the
+# pressure range, and the topological potential then orders them instead (only used with a given pressure_potential).
+PRESSURE_TIE_TOLERANCE = 1e-9
+
 
 class _Anchor(NamedTuple):
     """The neighbour v1 of a type 5 boundary node that the gradient is extrapolated from, and the edge joining them."""
@@ -66,6 +70,8 @@ class TopologicalBoundaryBuilder:
         self._min_reference_nodes = min_reference_nodes
         self._min_stencil_edges = min_stencil_edges
         self._shortfalls = []  # (node, what was short, found, minimum) of the boundary nodes of the current call
+        self._tie_potential = None  # topological potential that orders end nodes of equal pressure, current call
+        self._tie_tolerance = 0.0
 
     @classmethod
     def from_parameters(cls, parameters):
@@ -91,7 +97,7 @@ class TopologicalBoundaryBuilder:
             self._weighted_average_row(flownetwork, vid, val, ctx, constraint_rows, rhs, strict=True)
         self._warn_about_shortfalls()
 
-    def add_gradient_rows(self, flownetwork, vertices, values, ctx, constraint_rows, rhs):
+    def add_gradient_rows(self, flownetwork, vertices, values, ctx, constraint_rows, rhs, pressure_potential=None):
         """
         Type 5: replace the row of each node by its extrapolated gradient constraint, or by the weighted
         average of its reference nodes when no gradient stencil can be built.
@@ -101,13 +107,23 @@ class TopologicalBoundaryBuilder:
         :param ctx: GraphContext of the network
         :param constraint_rows: collects the replacement rows, through add(row, col, value)
         :param rhs: right-hand side, updated in place
+        :param pressure_potential: value per node that orders the two ends of an edge between vessels of the same
+                                   type, the higher end being at the higher pressure. The topological potential
+                                   (distance to veins minus distance to arteries) if omitted; the pressures of an
+                                   earlier solution can be given instead
         """
         if len(vertices) == 0:
             return
 
         validate_vessel_types(flownetwork)
         vessel_types = np.asarray(flownetwork.vessel_type).astype(int)
-        pressure_potential = compute_pressure_potential(vessel_types, ctx)
+        topological_potential = compute_pressure_potential(vessel_types, ctx)
+        if pressure_potential is None:
+            pressure_potential = topological_potential
+            self._tie_potential, self._tie_tolerance = None, 0.0
+        else:
+            self._tie_potential = topological_potential
+            self._tie_tolerance = PRESSURE_TIE_TOLERANCE * float(np.ptp(pressure_potential))
 
         for vid, val in zip(vertices, values):
             vid = int(vid)
@@ -269,16 +285,24 @@ class TopologicalBoundaryBuilder:
         return indices
 
     @staticmethod
-    def _orient_edge(u, v, vessel_types, potential):
+    def _orient_edge(u, v, vessel_types, potential, tie_potential=None, tie_tolerance=0.0):
         """
         Order the end nodes of an edge by pressure. The vessel hierarchy decides when the two vessel types
         differ, the pressure potential when they are equal.
 
+        :param tie_potential: potential that orders the end nodes when their values of potential differ by no more
+                              than tie_tolerance, so that nodes at the same pressure keep their topological order
         :return: (close_node, far_node), far_node being the one at higher pressure
         """
         rank_u = pressure_rank(vessel_types, u)
         rank_v = pressure_rank(vessel_types, v)
-        u_is_far = rank_u > rank_v if rank_u != rank_v else potential[u] >= potential[v]
+        if rank_u != rank_v:
+            u_is_far = rank_u > rank_v
+        else:
+            difference = potential[u] - potential[v]
+            if tie_potential is not None and abs(difference) <= tie_tolerance:
+                difference = tie_potential[u] - tie_potential[v]
+            u_is_far = difference >= 0
         return (v, u) if u_is_far else (u, v)
 
     def _stencil_edges(self, flownetwork, edge_indices, vessel_types, potential, dist_from_vid, only_vessel_type):
@@ -294,7 +318,8 @@ class TopologicalBoundaryBuilder:
                     vessel_types[u] != only_vessel_type or vessel_types[v] != only_vessel_type):
                 continue
 
-            close_node, far_node = self._orient_edge(u, v, vessel_types, potential)
+            close_node, far_node = self._orient_edge(u, v, vessel_types, potential, self._tie_potential,
+                                                     self._tie_tolerance)
             weight_u = self._compute_weight_by_dist(dist_from_vid[u])
             weight_v = self._compute_weight_by_dist(dist_from_vid[v])
             edges.append((close_node, far_node, float(flownetwork.length[i]), (weight_u + weight_v) / 2.0))

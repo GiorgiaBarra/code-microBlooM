@@ -109,3 +109,16 @@ def test_there_is_no_anchor_without_a_neighbour_of_the_same_vessel_type():
 def test_invalid_minimums_or_hops_limit_are_rejected(parameters, message):
     with pytest.raises(ValueError, match=message):
         TopologicalBoundaryBuilder.from_parameters(parameters)
+
+
+def test_edge_between_nodes_at_the_same_pressure_keeps_the_topological_order():
+    vessel_types = np.array([ARTERY, ARTERY])
+    pressure, topological = np.array([5.0, 5.0 + 1e-12]), np.array([2.0, 1.0])
+    assert TopologicalBoundaryBuilder._orient_edge(0, 1, vessel_types, pressure) == (0, 1)
+    assert TopologicalBoundaryBuilder._orient_edge(0, 1, vessel_types, pressure, topological, 1e-9) == (1, 0)
+
+
+def test_edge_between_nodes_at_different_pressures_ignores_the_topological_order():
+    vessel_types = np.array([ARTERY, ARTERY])
+    pressure, topological = np.array([5.0, 6.0]), np.array([2.0, 1.0])
+    assert TopologicalBoundaryBuilder._orient_edge(0, 1, vessel_types, pressure, topological, 1e-9) == (0, 1)

@@ -1,12 +1,19 @@
+import warnings
 from abc import ABC, abstractmethod
 from types import MappingProxyType
 import numpy as np
 from scipy.sparse import coo_matrix, csc_matrix
 from scipy.sparse.csgraph import connected_components
+from scipy.sparse.linalg import spsolve
 from enum import IntEnum
 
 from source.bloodflowmodel.network_graph import GraphContext
 from source.bloodflowmodel.topological_bc import TopologicalBoundaryBuilder
+
+
+# Default number of times the type 5 rows are rebuilt with the stencil edges oriented by the pressures of the
+# previous solution (parameter orientation_passes)
+DEFAULT_ORIENTATION_PASSES = 2
 
 
 class BuildSystem(ABC):
@@ -84,10 +91,18 @@ class BuildSystemSparseCsc(BuildSystem):
         Constructor of BuildSystemSparseCsc.
         :param PARAMETERS: Global simulation parameters stored in an immutable dictionary.
         :type PARAMETERS: MappingProxyType (basically an immutable dictionary).
-        :raises ValueError: if the weight_type parameter is not a known distance kernel.
+        :raises ValueError: if the weight_type parameter is not a known distance kernel, orient_by_pressure is not a
+                            boolean or orientation_passes is not an integer of at least 1.
         """
         super().__init__(PARAMETERS)
         self._topological = TopologicalBoundaryBuilder.from_parameters(PARAMETERS)
+        self._orient_by_pressure = PARAMETERS.get("orient_by_pressure", False)
+        if not isinstance(self._orient_by_pressure, (bool, np.bool_)):
+            raise ValueError(f"orient_by_pressure must be True or False, got {self._orient_by_pressure!r}.")
+        self._orientation_passes = PARAMETERS.get("orientation_passes", DEFAULT_ORIENTATION_PASSES)
+        if isinstance(self._orientation_passes, (bool, np.bool_)) \
+                or not isinstance(self._orientation_passes, (int, np.integer)) or self._orientation_passes < 1:
+            raise ValueError(f"orientation_passes must be an integer of at least 1, got {self._orientation_passes!r}.")
 
     @staticmethod
     def _validate_pressure_anchors(flownetwork):
@@ -197,12 +212,16 @@ class BuildSystemSparseCsc(BuildSystem):
         vertices, values = _boundaries_of_type(flownetwork, BoundaryType.FIXED_FLOW_RATE)
         rhs[vertices] = values
 
-    def _add_topological_rows(self, flownetwork, ctx, constraint_rows, rhs):
-        """Types 3 and 5: replace the row of each node by a constraint estimated from the nearby network."""
+    def _add_topological_rows(self, flownetwork, ctx, constraint_rows, rhs, pressure_potential=None):
+        """
+        Types 3 and 5: replace the row of each node by a constraint estimated from the nearby network.
+        pressure_potential, if given, orients the type 5 stencil edges instead of the topological potential.
+        """
         vertices, values = _boundaries_of_type(flownetwork, BoundaryType.WEIGHTED_AVERAGE)
         self._topological.add_weighted_average_rows(flownetwork, vertices, values, ctx, constraint_rows, rhs)
         vertices, values = _boundaries_of_type(flownetwork, BoundaryType.GRADIENT_EXTRAPOLATION)
-        self._topological.add_gradient_rows(flownetwork, vertices, values, ctx, constraint_rows, rhs)
+        self._topological.add_gradient_rows(flownetwork, vertices, values, ctx, constraint_rows, rhs,
+                                            pressure_potential)
 
     def build_linear_system(self, flownetwork):
         """
@@ -213,6 +232,10 @@ class BuildSystemSparseCsc(BuildSystem):
             Type 2: Fixed flow rate
             Type 3: Weighted average of nearby pressures + epsilon
             Type 5: Gradient extrapolation from the neighbouring edges + epsilon
+
+        With the parameter orient_by_pressure, the stencil edges of the type 5 rows between vessels of the same type
+        are oriented by the pressures of a first solution instead of the topological potential. The rows are rebuilt
+        orientation_passes times, each time from the solution of the matrix before.
         """
         ctx = GraphContext(flownetwork)
         self._validate_boundary_data(flownetwork)
@@ -220,6 +243,16 @@ class BuildSystemSparseCsc(BuildSystem):
         self._validate_pressure_anchors(flownetwork)
         self._ensure_subset_nodes(flownetwork)
 
+        self._assemble_system(flownetwork, ctx)
+        if self._orient_by_pressure and np.any(flownetwork.boundary_type == BoundaryType.GRADIENT_EXTRAPOLATION):
+            for _ in range(self._orientation_passes):
+                pressure = spsolve(flownetwork.system_matrix, flownetwork.rhs)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)  # the first assembly already reported the shortfalls
+                    self._assemble_system(flownetwork, ctx, pressure_potential=pressure)
+
+    def _assemble_system(self, flownetwork, ctx, pressure_potential=None):
+        """Assemble system_matrix and rhs, orienting the type 5 stencil edges by pressure_potential if given."""
         row, col, data = self._assemble_laplacian(flownetwork)
         rhs = np.zeros(flownetwork.nr_of_vs)
 
@@ -230,7 +263,7 @@ class BuildSystemSparseCsc(BuildSystem):
         constraint_rows = _SparseRows()
         self._add_fixed_pressure_rows(flownetwork, constraint_rows, rhs)
         self._set_flow_rates(flownetwork, rhs)
-        self._add_topological_rows(flownetwork, ctx, constraint_rows, rhs)
+        self._add_topological_rows(flownetwork, ctx, constraint_rows, rhs, pressure_potential)
 
         constraint_row, constraint_col, constraint_data = constraint_rows.arrays()
         flownetwork.system_matrix = csc_matrix(
