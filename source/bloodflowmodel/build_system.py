@@ -212,7 +212,7 @@ class BuildSystemSparseCsc(BuildSystem):
             Type 1: Fixed pressure
             Type 2: Fixed flow rate
             Type 3: Weighted average of nearby pressures + epsilon
-            Type 5: Path gradient extrapolation + epsilon
+            Type 5: Gradient extrapolation from the neighbouring edges + epsilon
         """
         ctx = GraphContext(flownetwork)
         self._validate_boundary_data(flownetwork)
