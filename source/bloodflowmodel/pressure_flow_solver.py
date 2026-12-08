@@ -8,6 +8,10 @@ from scipy.sparse.linalg import spsolve
 from pyamg import smoothed_aggregation_solver
 from scipy.sparse import csr_matrix
 
+from source.bloodflowmodel.negative_pressure_correction import (
+    read_settings, solve_with_pressure_floor, warn_about_corrections,
+)
+
 
 class PressureFlowSolver(ABC):
     """
@@ -148,7 +152,20 @@ def set_low_flow_threshold(flownetwork, local_balance):
 class PressureFlowSolverSparseDirect(PressureFlowSolver):
     """
     Class for calculating the pressure with a sparse direct solver.
+
+    A type 5 boundary node whose pressure comes out negative is set to pressure_floor and the system is solved
+    again (see negative_pressure_correction). The system matrix of the flow network is not changed by the correction.
     """
+
+    def __init__(self, PARAMETERS: MappingProxyType):
+        """
+        Constructor of PressureFlowSolverSparseDirect.
+        :param PARAMETERS: Global simulation parameters stored in an immutable dictionary.
+        :type PARAMETERS: MappingProxyType (basically an immutable dictionary).
+        :raises ValueError: if negative_pressure_correction, pressure_floor or max_pressure_corrections is invalid.
+        """
+        super().__init__(PARAMETERS)
+        self._correction = read_settings(PARAMETERS)
 
     def _solve_pressure(self, flownetwork):
         """
@@ -156,51 +173,14 @@ class PressureFlowSolverSparseDirect(PressureFlowSolver):
         :param flownetwork: flow network object
         :type flownetwork: source.flow_network.FlowNetwork
         """
-        A_original = flownetwork.system_matrix.copy()
-        b_original = flownetwork.rhs.copy()
-
-        A = A_original.tolil()
-        b = b_original.copy()
-
-        P_min = 1333.22  # ~10 mmHg
-        max_fix_iterations = 20
-        fixed_nodes = []
-
-        for fix_iter in range(max_fix_iterations):
-            pressure = spsolve(csr_matrix(A), b)
-
-            # Check only boundary nodes with negative pressure
-            boundary_vs = flownetwork.boundary_vs
-            boundary_types = flownetwork.boundary_type
-
-            # Only consider type 5 (gradient BC) nodes
-            type5_mask = boundary_types == 5
-            type5_vids = boundary_vs[type5_mask]
-
-            negative_bc = [(int(vid), pressure[int(vid)])
-                           for vid in type5_vids
-                           if pressure[int(vid)] < 0
-                           and int(vid) not in fixed_nodes]
-
-            if len(negative_bc) == 0:
-                break
-
-            # Fix the WORST one only
-            worst_vid, worst_p = min(negative_bc, key=lambda x: x[1])
-            fixed_nodes.append(worst_vid)
-
-            print(f"  Fix iter {fix_iter}: node {worst_vid} "
-                  f"P={worst_p:.1f} → {P_min:.1f} Pa "
-                  f"(total fixed: {len(fixed_nodes)})")
-
-            # Modify system: Dirichlet BC for this node
-            A[worst_vid, :] = 0
-            A[worst_vid, worst_vid] = 1.0
-            b[worst_vid] = P_min
-
-        if len(fixed_nodes) > 0:
-            print(f"  Fixed {len(fixed_nodes)} nodes. "
-                  f"Final min_P={pressure.min():.1f} Pa")
+        if self._correction.enabled:
+            type5_nodes = flownetwork.boundary_vs[flownetwork.boundary_type == 5]
+            result = solve_with_pressure_floor(flownetwork.system_matrix, flownetwork.rhs, type5_nodes,
+                                               self._correction.floor, self._correction.max_corrections)
+            warn_about_corrections(result, self._correction.floor, self._correction.max_corrections, stacklevel=3)
+            pressure = result.pressure
+        else:
+            pressure = spsolve(csr_matrix(flownetwork.system_matrix), flownetwork.rhs)
 
         flownetwork.pressure = pressure
 

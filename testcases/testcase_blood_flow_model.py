@@ -85,6 +85,10 @@ PARAMETERS = MappingProxyType(
                                       # pressures of a first solution instead of the topological potential
         "orientation_passes": 2,  # only needed if orient_by_pressure is True: how many times the type 5 rows are
                                   # rebuilt, each time from the pressures of the matrix before
+        "negative_pressure_correction": True,  # direct solver: set a type 5 node with a negative pressure to
+                                               # pressure_floor and solve again
+        "pressure_floor": 1333.22,  # [Pa] only needed if negative_pressure_correction is True
+        "max_pressure_corrections": 20,  # only needed if negative_pressure_correction is True: most nodes corrected
         "weight_type": "uniform",  # weight computation method: "uniform", "inverse_distance" or "gaussian_euclidean"
         "gaussian_sigma": 2.0,  # only needed if weight_type is "gaussian_euclidean"
 
