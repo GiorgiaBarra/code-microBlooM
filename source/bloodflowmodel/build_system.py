@@ -79,6 +79,16 @@ class BuildSystemSparseCsc(BuildSystem):
     Class for building a sparse linear system of equations (csc_matrix).
     """
 
+    def __init__(self, PARAMETERS: MappingProxyType):
+        """
+        Constructor of BuildSystemSparseCsc.
+        :param PARAMETERS: Global simulation parameters stored in an immutable dictionary.
+        :type PARAMETERS: MappingProxyType (basically an immutable dictionary).
+        :raises ValueError: if the weight_type parameter is not a known distance kernel.
+        """
+        super().__init__(PARAMETERS)
+        self._topological = TopologicalBoundaryBuilder.from_parameters(PARAMETERS)
+
     def _check_type1_anchor_per_component(self, flownetwork, ctx, vs_type_1):
         """
         Raise if any connected component (built from edges with transmiss > 0)
@@ -204,11 +214,10 @@ class BuildSystemSparseCsc(BuildSystem):
 
     def _add_topological_rows(self, flownetwork, ctx, constraint_rows, rhs):
         """Types 3 and 5: replace the row of each node by a constraint estimated from the nearby network."""
-        topological = TopologicalBoundaryBuilder.from_parameters(self._PARAMETERS)
         vertices, values = _boundaries_of_type(flownetwork, BoundaryType.WEIGHTED_AVERAGE)
-        topological.add_weighted_average_rows(flownetwork, vertices, values, ctx, constraint_rows, rhs)
+        self._topological.add_weighted_average_rows(flownetwork, vertices, values, ctx, constraint_rows, rhs)
         vertices, values = _boundaries_of_type(flownetwork, BoundaryType.GRADIENT_EXTRAPOLATION)
-        topological.add_gradient_rows(flownetwork, vertices, values, ctx, constraint_rows, rhs)
+        self._topological.add_gradient_rows(flownetwork, vertices, values, ctx, constraint_rows, rhs)
 
     def build_linear_system(self, flownetwork):
         """
