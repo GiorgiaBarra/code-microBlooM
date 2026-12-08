@@ -1,8 +1,8 @@
 from abc import ABC, abstractmethod
 from types import MappingProxyType
-from collections import deque
 import numpy as np
-from scipy.sparse import csc_matrix
+from scipy.sparse import coo_matrix, csc_matrix
+from scipy.sparse.csgraph import connected_components
 from enum import IntEnum
 
 from source.bloodflowmodel.network_graph import GraphContext
@@ -89,52 +89,30 @@ class BuildSystemSparseCsc(BuildSystem):
         super().__init__(PARAMETERS)
         self._topological = TopologicalBoundaryBuilder.from_parameters(PARAMETERS)
 
-    def _check_type1_anchor_per_component(self, flownetwork, ctx, vs_type_1):
+    @staticmethod
+    def _validate_pressure_anchors(flownetwork):
         """
-        Raise if any connected component (built from edges with transmiss > 0)
-        contains no Type 1 (fixed pressure) node. Without such an anchor, the
-        component's pressure level is undetermined and the system matrix
-        becomes singular.
+        Raise ValueError if a connected component of the network holds no type 1 (fixed pressure) node. Edges without
+        transmissibility do not connect. Without a fixed pressure the pressure level of a component is undetermined
+        and the system matrix is singular.
         """
-        transmiss = flownetwork.transmiss
-        edge_list = flownetwork.edge_list
+        edge_list = flownetwork.edge_list[flownetwork.transmiss > 0]
+        nr_of_vs = flownetwork.nr_of_vs
+        conducting_edges = coo_matrix((np.ones(len(edge_list)), (edge_list[:, 0], edge_list[:, 1])),
+                                      shape=(nr_of_vs, nr_of_vs))
+        _, component_of_node = connected_components(conducting_edges, directed=False)
+        component_sizes = np.bincount(component_of_node)
 
-        adjacency = {}
-        for i, e in enumerate(edge_list):
-            if transmiss[i] <= 0:
-                continue
-            u, v = int(e[0]), int(e[1])
-            adjacency.setdefault(u, []).append(v)
-            adjacency.setdefault(v, []).append(u)
+        anchored = np.zeros(len(component_sizes), dtype=bool)
+        anchor_vertices, _ = _boundaries_of_type(flownetwork, BoundaryType.FIXED_PRESSURE)
+        anchored[component_of_node[anchor_vertices]] = True
 
-        anchored = set(int(v) for v in vs_type_1)
-        visited = np.zeros(ctx.n_nodes, dtype=bool)
-        unanchored_components = []
-
-        for start in range(ctx.n_nodes):
-            if visited[start]:
-                continue
-            component = []
-            queue = deque([start])
-            visited[start] = True
-            while queue:
-                node = queue.popleft()
-                component.append(node)
-                for neighbor in adjacency.get(node, []):
-                    if not visited[neighbor]:
-                        visited[neighbor] = True
-                        queue.append(neighbor)
-
-            if len(component) > 1 and not any(n in anchored for n in component):
-                unanchored_components.append(component)
-
-        if unanchored_components:
-            sizes = [len(c) for c in unanchored_components]
-            example = unanchored_components[0][:5]
+        unanchored = np.flatnonzero((component_sizes > 1) & ~anchored)
+        if len(unanchored) > 0:
+            example = np.flatnonzero(component_of_node == unanchored[0])[:5].tolist()
             raise ValueError(
-                f"Found {len(unanchored_components)} connected component(s) "
-                f"(sizes: {sizes}) with no Type 1 (fixed pressure) node. "
-                f"The system matrix would be singular. Example node(s) from "
+                f"Found {len(unanchored)} connected component(s) (sizes: {component_sizes[unanchored].tolist()}) "
+                f"with no Type 1 (fixed pressure) node. The system matrix would be singular. Example node(s) from "
                 f"one such component: {example}."
             )
 
@@ -232,6 +210,7 @@ class BuildSystemSparseCsc(BuildSystem):
         ctx = GraphContext(flownetwork)
         self._validate_boundary_data(flownetwork)
         self._validate_edge_data(flownetwork)
+        self._validate_pressure_anchors(flownetwork)
         self._ensure_subset_nodes(flownetwork)
 
         row, col, data = self._assemble_laplacian(flownetwork)

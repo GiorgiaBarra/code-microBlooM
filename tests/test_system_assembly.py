@@ -79,3 +79,26 @@ def test_unknown_weight_type_is_rejected():
 def test_unknown_weight_type_is_rejected_when_the_build_system_is_created():
     with pytest.raises(ValueError, match="not recognized"):
         BuildSystemSparseCsc(MappingProxyType({"weight_type": "bogus"}))
+
+
+def test_network_without_a_fixed_pressure_node_is_rejected():
+    network = make_network(CHAIN, [(0, FIXED_FLOW_RATE, 1.0), (4, WEIGHTED_AVERAGE, 0.0)])
+    with pytest.raises(ValueError, match="no Type 1"):
+        build_system(network)
+
+
+def test_component_without_a_fixed_pressure_node_is_reported_with_its_size_and_nodes():
+    network = make_network(CHAIN + [(5, 6), (6, 7)], [(0, FIXED_PRESSURE, 1.0), (4, FIXED_PRESSURE, 0.0)])
+    with pytest.raises(ValueError, match=r"1 connected component\(s\) \(sizes: \[3\]\).*\[5, 6, 7\]"):
+        build_system(network)
+
+
+def test_edges_without_transmissibility_do_not_connect_a_component_to_its_anchor():
+    network = make_network(CHAIN, [(0, FIXED_PRESSURE, 1.0)], transmiss=[1, 0, 1, 1])
+    with pytest.raises(ValueError, match=r"sizes: \[3\].*\[2, 3, 4\]"):
+        build_system(network)
+
+
+def test_every_component_with_a_fixed_pressure_node_is_accepted():
+    network = make_network(CHAIN + [(5, 6)], [(0, FIXED_PRESSURE, 1.0), (6, FIXED_PRESSURE, 0.0)])
+    build_system(network)

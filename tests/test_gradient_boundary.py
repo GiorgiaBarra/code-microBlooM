@@ -54,7 +54,7 @@ def test_gradient_boundary_requires_both_an_artery_and_a_vein():
 
 @pytest.mark.filterwarnings("ignore:invalid value encountered in subtract")
 def test_gradient_boundary_rejects_networks_with_parts_unreachable_from_arteries_or_veins():
-    network = make_network(CHAIN6 + [(7, 8)], [(0, GRADIENT, 0.0), (6, FIXED_PRESSURE, 0.0)],
+    network = make_network(CHAIN6 + [(7, 8)], [(0, GRADIENT, 0.0), (6, FIXED_PRESSURE, 0.0), (8, FIXED_PRESSURE, 0.0)],
                            vessel_type=[ARTERY] * 6 + [VEIN, CAPILLARY, CAPILLARY])
     with pytest.raises(ValueError, match="Pressure potential is non-finite"):
         build_system(network)
